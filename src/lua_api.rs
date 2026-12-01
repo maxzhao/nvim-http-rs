@@ -90,6 +90,7 @@ fn event_to_lua_table(lua: &Lua, event: Event) -> LuaResult<LuaTable> {
             bytes_written,
             output_path,
             http_version,
+            peer_spki_pin,
         } => {
             let (map_tbl, raw_tbl) = headers_to_lua_tables(lua, headers)?;
             tbl.raw_set("type", "done")?;
@@ -103,6 +104,9 @@ fn event_to_lua_table(lua: &Lua, event: Event) -> LuaResult<LuaTable> {
                 tbl.raw_set("output_path", p)?;
             }
             tbl.raw_set("http_version", http_version)?;
+            if let Some(pin) = peer_spki_pin {
+                tbl.raw_set("peer_spki_pin", pin)?;
+            }
         }
         Event::Error {
             code,
@@ -203,7 +207,6 @@ fn parse_lua_multipart(tbl: LuaTable) -> LuaResult<Vec<MultipartPart>> {
         ));
     }
 
-    // Reject non-array or sparse tables.
     let mut total_pairs = 0usize;
     for pair in tbl.pairs::<LuaValue, LuaValue>() {
         let (k, _) = pair?;
@@ -238,13 +241,10 @@ fn parse_lua_multipart(tbl: LuaTable) -> LuaResult<Vec<MultipartPart>> {
             LuaError::RuntimeError(format!("spec.multipart[{idx}] must be a table"))
         })?;
 
-        let name_raw: String = item
-            .get::<Option<String>>("name")?
-            .ok_or_else(|| {
-                LuaError::RuntimeError(format!("spec.multipart[{idx}].name is required"))
-            })?;
-        let name =
-            validate_multipart_token("name", &name_raw).map_err(LuaError::RuntimeError)?;
+        let name_raw: String = item.get::<Option<String>>("name")?.ok_or_else(|| {
+            LuaError::RuntimeError(format!("spec.multipart[{idx}].name is required"))
+        })?;
+        let name = validate_multipart_token("name", &name_raw).map_err(LuaError::RuntimeError)?;
 
         let value_opt: Option<LuaString> = item.get("value")?;
         let file_path_opt: Option<String> = item.get("file_path")?;
@@ -255,9 +255,8 @@ fn parse_lua_multipart(tbl: LuaTable) -> LuaResult<Vec<MultipartPart>> {
                 Some(s)
             }
         });
-        let content_type_opt: Option<String> = item
-            .get::<Option<String>>("content_type")?
-            .and_then(|s| {
+        let content_type_opt: Option<String> =
+            item.get::<Option<String>>("content_type")?.and_then(|s| {
                 let t = s.trim();
                 if t.is_empty() {
                     None
@@ -413,6 +412,8 @@ fn parse_request_spec(spec: LuaTable) -> LuaResult<RequestSpec> {
     let proxy: Option<String> = spec.get("proxy")?;
     let no_proxy: bool = spec.get::<Option<bool>>("no_proxy")?.unwrap_or(false);
     let allow_insecure: bool = spec.get::<Option<bool>>("allow_insecure")?.unwrap_or(false);
+    let pinned_pubkey: Option<String> = spec.get("pinned_pubkey")?;
+    let capture_spki_pin: bool = spec.get::<Option<bool>>("capture_spki_pin")?.unwrap_or(false);
     let http1_only: bool = spec.get::<Option<bool>>("http1_only")?.unwrap_or(false);
     let compressed: Option<bool> = spec.get("compressed")?;
 
@@ -434,6 +435,8 @@ fn parse_request_spec(spec: LuaTable) -> LuaResult<RequestSpec> {
         proxy,
         no_proxy,
         allow_insecure,
+        pinned_pubkey,
+        capture_spki_pin,
         http1_only,
         compressed,
         connect_timeout_ms,

@@ -1,4 +1,4 @@
--- Headless Neovim integration test for nvim-http-rs v0.2.0 (api_version = 2)
+-- Headless Neovim integration test for nvim-http-rs v0.3.0 (api_version = 3)
 -- Run:
 --   MAXA_HTTP_LIB=/path/to/libnvim_http.so nvim --headless -u NONE --cmd "luafile tests/nvim_headless_test.lua"
 
@@ -30,10 +30,10 @@ assert_true(type(loader) == "function", "package.loadlib failed: " .. tostring(l
 local mod = loader()
 assert_true(type(mod) == "table", "module must return a table")
 
--- 1. Check version() -> v0.2.0, api_version = 2
+-- 1. Check version() -> v0.3.0, api_version = 3
 local ver = mod.version()
-assert_eq(ver.api_version, 2, "version.api_version")
-assert_eq(ver.version, "0.2.0", "version.version")
+assert_eq(ver.api_version, 3, "version.api_version")
+assert_eq(ver.version, "0.3.0", "version.version")
 print(string.format("OK version(): %s (api_version=%d)", ver.version, ver.api_version))
 
 -- 2. Check wakeup_fd() and bind vim.uv.new_poll (zero polling timers!)
@@ -76,6 +76,8 @@ local function start_req(spec, on_event)
   return req, id
 end
 
+local binary_sample = "\137PNG\r\n\26\n\0\1\255\254\128\0END"
+
 -- 3. Spin up an in-process mock HTTP/1.1 server on loopback using vim.uv.new_tcp()
 local server = assert(uv.new_tcp())
 assert(server:bind("127.0.0.1", 0))
@@ -113,6 +115,20 @@ server:listen(128, function(err)
         "Connection: close",
         "",
         body,
+      }, "\r\n")
+      client:write(resp, function()
+        if not client:is_closing() then
+          client:close()
+        end
+      end)
+    elseif path == "/binary" then
+      local resp = table.concat({
+        "HTTP/1.1 200 OK",
+        "Content-Type: image/png",
+        "Content-Length: " .. tostring(#binary_sample),
+        "Connection: close",
+        "",
+        binary_sample,
       }, "\r\n")
       client:write(resp, function()
         if not client:is_closing() then
@@ -165,7 +181,6 @@ server:listen(128, function(err)
         end
       end)
     elseif path == "/too-large-hdr" then
-      -- Advertise huge Content-Length without sending body; client must reject immediately on header!
       client:write("HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: 999999\r\nConnection: close\r\n\r\n")
     elseif path:match("^/sse/") then
       local id = path:match("^/sse/(%d+)") or "0"
@@ -411,7 +426,6 @@ assert_true(pos_m and pos_1 and pos_2 and pos_m < pos_1 and pos_1 < pos_2, "mult
 assert_true(mp_done.body:find("PNG-DATA-ONE", 1, true) ~= nil, "first file content")
 assert_true(mp_done.body:find("JPG-DATA-TWO", 1, true) ~= nil, "second file content")
 
--- Manual Content-Type rejected synchronously
 local ct_ok, ct_err = pcall(mod.request, {
   method = "POST",
   url = base_url .. "/multipart",
@@ -421,7 +435,6 @@ local ct_ok, ct_err = pcall(mod.request, {
 assert_eq(ct_ok, false, "manual Content-Type with multipart must be rejected")
 assert_true(tostring(ct_err):find("Content%-Type") ~= nil, "error mentions Content-Type")
 
--- Missing file yields structured io error
 local missing_err = nil
 start_req({
   method = "POST",
@@ -496,9 +509,190 @@ assert_eq(hdr_max_err.status, 200, "max_bytes header error status")
 assert_eq(uv.fs_stat(hdr_max_out), nil, "output_path must not exist after max_bytes rejection")
 print("OK Test F: immediate Content-Length > max_bytes header rejection with status=200")
 
+-- Test G: 8-bit binary-clean body & chunks delivery
+local bin_done = nil
+start_req({
+  method = "GET",
+  url = base_url .. "/binary",
+  no_proxy = true,
+}, function(ev)
+  if ev.type == "done" then
+    bin_done = ev
+  elseif ev.type == "error" then
+    fail("binary request error: " .. vim.inspect(ev))
+  end
+end)
+assert_true(vim.wait(3000, function() return bin_done ~= nil end, 10), "binary request timeout")
+assert_eq(bin_done.body, binary_sample, "buffered binary body exact match")
+
+local bin_chunks = {}
+local bin_chunk_done = nil
+start_req({
+  method = "GET",
+  url = base_url .. "/binary",
+  stream_mode = "chunks",
+  no_proxy = true,
+}, function(ev)
+  if ev.type == "chunk" then
+    table.insert(bin_chunks, ev.data)
+  elseif ev.type == "done" then
+    bin_chunk_done = ev
+  elseif ev.type == "error" then
+    fail("binary chunks error: " .. vim.inspect(ev))
+  end
+end)
+assert_true(vim.wait(3000, function() return bin_chunk_done ~= nil end, 10), "binary chunks timeout")
+assert_eq(table.concat(bin_chunks), binary_sample, "chunked binary body exact match")
+print("OK Test G: 8-bit binary-clean body & chunks verified byte-exact")
+
+-- Test H: Live HTTPS capture_spki_pin + pinned_pubkey (matching openssl SPKI pin) + mismatch + guards
+local tls_proc = nil
+if vim.fn.executable("openssl") == 1 and vim.fn.executable("python3") == 1 then
+  local key_file = tmp_dir .. "/srv.key"
+  local cert_file = tmp_dir .. "/srv.crt"
+  local port_file = tmp_dir .. "/tls.port"
+
+  local gen = vim.system({
+    "openssl", "req", "-x509", "-newkey", "ec",
+    "-pkeyopt", "ec_paramgen_curve:prime256v1",
+    "-keyout", key_file, "-out", cert_file,
+    "-days", "1", "-nodes", "-subj", "/CN=roaming-device.invalid",
+  }):wait()
+  assert_eq(gen.code, 0, "openssl self-signed cert generation")
+
+  local pin_res = vim.system({
+    "sh", "-c",
+    string.format(
+      'openssl x509 -in %q -pubkey -noout | openssl pkey -pubin -outform DER | openssl dgst -sha256 -binary | openssl base64 -A',
+      cert_file
+    ),
+  }):wait()
+  assert_eq(pin_res.code, 0, "openssl expected pin calculation")
+  local expected_openssl_pin = "sha256//" .. vim.trim(pin_res.stdout)
+
+  local py_script = [[
+import http.server, ssl, sys
+cert, key, port_file = sys.argv[1], sys.argv[2], sys.argv[3]
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        body = b'{"ok":true}'
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+    def log_message(self, *args):
+        pass
+srv = http.server.HTTPServer(("127.0.0.1", 0), H)
+ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+ctx.load_cert_chain(cert, key)
+srv.socket = ctx.wrap_socket(srv.socket, server_side=True)
+with open(port_file, "w") as f:
+    f.write(str(srv.server_address[1]))
+srv.serve_forever()
+]]
+  tls_proc = vim.system({ "python3", "-c", py_script, cert_file, key_file, port_file })
+  assert_true(vim.wait(5000, function()
+    local st = uv.fs_stat(port_file)
+    return st ~= nil and st.size > 0
+  end, 20), "local TLS server startup timeout")
+  local tls_port = tonumber(vim.trim(vim.fn.readfile(port_file)[1]))
+  local tls_url = string.format("https://127.0.0.1:%d/v1/identity", tls_port)
+
+  -- H1: capture_spki_pin matches openssl SPKI SHA-256 pin verbatim
+  local cap_done = nil
+  start_req({
+    method = "GET",
+    url = tls_url,
+    capture_spki_pin = true,
+    follow_redirects = false,
+    no_proxy = true,
+  }, function(ev)
+    if ev.type == "done" then
+      cap_done = ev
+    elseif ev.type == "error" then
+      fail("capture_spki_pin error: " .. vim.inspect(ev))
+    end
+  end)
+  assert_true(vim.wait(5000, function() return cap_done ~= nil end, 10), "capture_spki_pin timeout")
+  assert_eq(cap_done.status, 200, "capture_spki_pin status")
+  assert_eq(cap_done.peer_spki_pin, expected_openssl_pin, "captured SPKI pin must match openssl exactly")
+
+  -- H2: pinned_pubkey with matching openssl pin succeeds despite SAN mismatch (LAN IP roaming)
+  local pin_done = nil
+  start_req({
+    method = "GET",
+    url = tls_url,
+    pinned_pubkey = expected_openssl_pin,
+    no_proxy = true,
+  }, function(ev)
+    if ev.type == "done" then
+      pin_done = ev
+    elseif ev.type == "error" then
+      fail("pinned_pubkey error: " .. vim.inspect(ev))
+    end
+  end)
+  assert_true(vim.wait(5000, function() return pin_done ~= nil end, 10), "pinned_pubkey timeout")
+  assert_eq(pin_done.status, 200, "pinned_pubkey status")
+  assert_eq(pin_done.body, '{"ok":true}', "pinned_pubkey body")
+
+  -- H3: Wrong pinned_pubkey fails with code = "tls"
+  local wrong_pin = "sha256//" .. string.rep("A", 43) .. "="
+  local pin_mismatch_err = nil
+  start_req({
+    method = "GET",
+    url = tls_url,
+    pinned_pubkey = wrong_pin,
+    no_proxy = true,
+  }, function(ev)
+    if ev.type == "error" then
+      pin_mismatch_err = ev
+    end
+  end)
+  assert_true(vim.wait(5000, function() return pin_mismatch_err ~= nil end, 10), "pin mismatch timeout")
+  assert_eq(pin_mismatch_err.code, "tls", "wrong pinned_pubkey error code")
+
+  -- H4: Malformed pinned_pubkey and guarded capture_spki_pin fail pre-dispatch with invalid_request
+  local malformed_err = nil
+  start_req({
+    method = "GET",
+    url = tls_url,
+    pinned_pubkey = "sha256//bad-pin",
+    no_proxy = true,
+  }, function(ev)
+    if ev.type == "error" then
+      malformed_err = ev
+    end
+  end)
+  assert_true(vim.wait(2000, function() return malformed_err ~= nil end, 10), "malformed pin timeout")
+  assert_eq(malformed_err.code, "invalid_request", "malformed pin error code")
+
+  local auth_cap_err = nil
+  start_req({
+    method = "GET",
+    url = tls_url,
+    capture_spki_pin = true,
+    follow_redirects = false,
+    headers = { Authorization = "Bearer nope" },
+    no_proxy = true,
+  }, function(ev)
+    if ev.type == "error" then
+      auth_cap_err = ev
+    end
+  end)
+  assert_true(vim.wait(2000, function() return auth_cap_err ~= nil end, 10), "auth capture guard timeout")
+  assert_eq(auth_cap_err.code, "invalid_request", "capture_spki_pin with Authorization must fail")
+
+  tls_proc:kill(9)
+  tls_proc:wait()
+  print("OK Test H: live HTTPS capture_spki_pin (openssl match), pinned_pubkey roaming/mismatch, and guards verified")
+else
+  fail("openssl and python3 are required for live HTTPS SPKI pinning headless verification")
+end
+
 vim.fn.delete(tmp_dir, "rf")
 
--- Test G: Malformed proxy structured error & cancel()
+-- Test I: Malformed proxy structured error & cancel()
 local proxy_err = nil
 start_req({
   method = "GET",
@@ -528,9 +722,9 @@ assert_true(vim.wait(3000, function() return cancel_lines >= 1 end, 10), "slow s
 assert_eq(slow_req:cancel(), true, "first cancel() returns true")
 assert_eq(slow_req:cancel(), false, "second cancel() returns false")
 active[slow_id] = nil
-print("OK Test G: malformed proxy error & cancel() verified")
+print("OK Test I: malformed proxy error & cancel() verified")
 
--- Test H: Leave an in-flight request open and exit via VimLeavePre cleanly
+-- Test J: Leave an in-flight request open and exit via VimLeavePre cleanly
 local _in_flight_on_exit = mod.request({
   method = "GET",
   url = base_url .. "/slow",
@@ -553,7 +747,7 @@ vim.api.nvim_create_autocmd("VimLeavePre", {
     if server and not server:is_closing() then
       server:close()
     end
-    print("OK Test H: VimLeavePre cleanup ran cleanly with in-flight request")
+    print("OK Test J: VimLeavePre cleanup ran cleanly with in-flight request")
   end,
 })
 

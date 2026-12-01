@@ -798,8 +798,9 @@ dependencies = [
 
 [[package]]
 name = "nvim-http-rs"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
+ "base64 0.22.1",
  "bytes",
  "futures-util",
  "http-body-util",
@@ -809,6 +810,7 @@ dependencies = [
  "mlua",
  "rcgen",
  "reqwest",
+ "ring",
  "rustls",
  "rustls-pki-types",
  "tempfile",

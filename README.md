@@ -5,7 +5,10 @@ In-process Rust HTTP/1.1, HTTP/2, and SSE native Lua module (`cdylib`) for Neovi
 ## Highlights
 
 - **Pure Lua-module C ABI (`luaopen_nvim_http`)**: Zero `nvim-oxi` dependency, zero Neovim C/libuv symbol coupling, and zero system OpenSSL (`native-tls`) linkage.
-- **Pooled HTTP/1.1 & HTTP/2 multiplexing**: Global thread-safe `reqwest::Client` LRU pool (capacity 32) keyed by `(proxy_url, no_proxy, allow_insecure, http1_only, follow_redirects, connect_timeout_ms)` with strict proxy environment isolation (`ClientBuilder::no_proxy()` when direct) and per-request redirect policy (`limited(10)` vs `none()`).
+- **Pooled HTTP/1.1 & HTTP/2 multiplexing**: Global thread-safe `reqwest::Client` LRU pool (capacity 32) keyed by `(proxy_url, no_proxy, allow_insecure, pinned_pubkey, http1_only, follow_redirects, connect_timeout_ms)` with strict proxy environment isolation (`ClientBuilder::no_proxy()` when direct) and per-request redirect policy (`limited(10)` vs `none()`).
+- **SPKI SHA-256 public-key pinning & first-contact capture**:
+  - `pinned_pubkey = "sha256//<base64>"`: Custom `rustls::ClientConfig` verifier (`ring::digest::SHA256` + constant-time comparison over extracted X.509 SPKI DER, delegating TLS 1.2/1.3 handshake signature verification to `rustls::crypto`) enabling pooled TLS pinning across LAN IP roaming without `danger_accept_invalid_certs`.
+  - `capture_spki_pin = true`: One-shot unpooled HTTPS probe (requires `follow_redirects = false`, no body, no `Authorization`/`Proxy-Authorization`) returning `peer_spki_pin` on `done`.
 - **Zero-polling Unix wakeup**: Process-shared nonblocking self-pipe (`O_CLOEXEC | O_NONBLOCK`) via `wakeup_fd()` for `vim.uv.new_poll(fd)` integration on Linux/macOS/Android; returns `nil` on Windows for active-only timer polling.
 - **Streaming & out-of-heap file I/O**:
   - `body_path`: 64 KiB chunked streaming upload directly from disk.
@@ -21,7 +24,7 @@ In-process Rust HTTP/1.1, HTTP/2, and SSE native Lua module (`cdylib`) for Neovi
 local loader = assert(package.loadlib("/path/to/libnvim_http.so", "luaopen_nvim_http"))
 local http = loader()
 
-local ver = http.version()        -- { version = "0.2.0", api_version = 2 }
+local ver = http.version()        -- { version = "0.3.0", api_version = 3 }
 local wfd = http.wakeup_fd()      -- integer fd on Unix, nil on Windows
 local req = http.request({
   method = "POST",
@@ -64,11 +67,11 @@ Releases are built locally on each target host and published directly via `gh re
 ./scripts/release.sh
 
 # Create or update a GitHub Release with the staged binary and SHA256SUMS
-./scripts/release.sh --publish v0.2.0
+./scripts/release.sh --publish v0.3.0
 
 # On an additional platform host (e.g., macOS / Windows / Android), append its
 # binary to an existing release while preserving previously uploaded assets:
-./scripts/release.sh --publish v0.2.0 --merge-existing
+./scripts/release.sh --publish v0.3.0 --merge-existing
 ```
 
 Canonical release asset filenames:

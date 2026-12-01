@@ -1,9 +1,10 @@
-use crate::pool::{ClientPool, PoolKey};
+use crate::pool::{global_pool, ClientPool, PoolKey};
 use crate::request::{spawn_request, RequestHandle};
 use crate::runtime::runtime;
 use crate::spec::{
     redact_error_message, Event, MultipartPart, RequestBody, RequestSpec, StreamMode, API_VERSION,
 };
+use crate::tls_pin::{extract_spki_der, format_spki_pin, parse_pinned_pubkey};
 use crate::wakeup;
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full, StreamBody};
@@ -37,6 +38,8 @@ fn base_spec(url: &str) -> RequestSpec {
         proxy: None,
         no_proxy: false,
         allow_insecure: false,
+        pinned_pubkey: None,
+        capture_spki_pin: false,
         http1_only: false,
         compressed: None,
         connect_timeout_ms: Some(5000),
@@ -98,44 +101,349 @@ where
     (addr, accepts)
 }
 
-#[test]
-fn test_api_version_is_2() {
-    assert_eq!(API_VERSION, 2);
-    assert_eq!(env!("CARGO_PKG_VERSION"), "0.2.0");
+async fn start_tls_server<F, Fut>(
+    san_names: Vec<String>,
+    handler: F,
+) -> (SocketAddr, String, Arc<AtomicUsize>)
+where
+    F: Fn(Request<Incoming>) -> Fut + Send + Sync + 'static,
+    Fut: std::future::Future<Output = Result<Response<Full<Bytes>>, Infallible>> + Send + 'static,
+{
+    let _ = rustls::crypto::ring::default_provider().install_default();
+
+    let cert = rcgen::generate_simple_self_signed(san_names).expect("generate self-signed cert");
+    let expected_pin = format_spki_pin(&cert.key_pair.public_key_der());
+    let cert_der = rustls_pki_types::CertificateDer::from(cert.cert);
+    let key_der = rustls_pki_types::PrivateKeyDer::Pkcs8(
+        rustls_pki_types::PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der()),
+    );
+
+    let mut tls_cfg = rustls::ServerConfig::builder()
+        .with_no_client_auth()
+        .with_single_cert(vec![cert_der], key_der)
+        .expect("server tls config");
+    tls_cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(tls_cfg));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let accepts = Arc::new(AtomicUsize::new(0));
+    let accepts_clone = Arc::clone(&accepts);
+    let handler = Arc::new(handler);
+
+    tokio::spawn(async move {
+        loop {
+            let Ok((tcp, _)) = listener.accept().await else {
+                break;
+            };
+            accepts_clone.fetch_add(1, Ordering::SeqCst);
+            let acceptor = acceptor.clone();
+            let h = Arc::clone(&handler);
+            tokio::spawn(async move {
+                let Ok(tls_stream) = acceptor.accept(tcp).await else {
+                    return;
+                };
+                let io = TokioIo::new(tls_stream);
+                let svc = service_fn(move |req| {
+                    let h = Arc::clone(&h);
+                    async move { h(req).await }
+                });
+                let _ = AutoBuilder::new(TokioExecutor::new())
+                    .serve_connection(io, svc)
+                    .await;
+            });
+        }
+    });
+
+    (addr, expected_pin, accepts)
 }
 
 #[test]
-fn test_http1_echo_and_non_2xx_streaming_capture() {
+fn test_api_version_is_3() {
+    assert_eq!(API_VERSION, 3);
+    assert_eq!(env!("CARGO_PKG_VERSION"), "0.3.0");
+}
+
+#[test]
+fn test_spki_der_extraction_and_pin_parsing() {
+    // Default rcgen key (ECDSA P-256)
+    let cert_ec = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+    let spki_ec = extract_spki_der(cert_ec.cert.der()).expect("extract EC SPKI");
+    assert_eq!(spki_ec, cert_ec.key_pair.public_key_der().as_slice());
+
+    // Ed25519 key
+    let key_ed = rcgen::KeyPair::generate_for(&rcgen::PKCS_ED25519).unwrap();
+    let params_ed = rcgen::CertificateParams::new(vec!["device.local".to_string()]).unwrap();
+    let cert_ed = params_ed.self_signed(&key_ed).unwrap();
+    let spki_ed = extract_spki_der(cert_ed.der()).expect("extract Ed25519 SPKI");
+    assert_eq!(spki_ed, key_ed.public_key_der().as_slice());
+
+    // Malformed DER rejected cleanly without panicking
+    assert!(extract_spki_der(&[]).is_err());
+    assert!(extract_spki_der(&[0x30, 0x80, 0x00, 0x00]).is_err()); // indefinite length
+    assert!(extract_spki_der(&[0x30, 0x81, 0x05, 0, 0, 0, 0, 0]).is_err()); // non-minimal length
+    assert!(extract_spki_der(&cert_ec.cert.der()[..20]).is_err()); // truncated
+
+    // Pin parser validation
+    let valid_pin = format_spki_pin(spki_ec);
+    let (digest_bytes, canonical) = parse_pinned_pubkey(&valid_pin).expect("valid pin");
+    assert_eq!(digest_bytes.len(), 32);
+    assert_eq!(canonical, valid_pin);
+
+    assert!(parse_pinned_pubkey("sha1//AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=").is_err());
+    assert!(parse_pinned_pubkey("sha256/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=").is_err());
+    assert!(parse_pinned_pubkey("sha256//not-valid-base64!!!").is_err());
+    assert!(parse_pinned_pubkey("sha256//AAAA").is_err()); // only 3 bytes
+    assert!(parse_pinned_pubkey(&format!("{valid_pin} ")).is_err()); // trailing whitespace
+    assert!(parse_pinned_pubkey(valid_pin.trim_end_matches('=')).is_err()); // unpadded
+}
+
+#[test]
+fn test_pinned_pubkey_tls_roaming_pool_reuse_mismatch_and_malformed() {
     let rt = runtime();
-    let (addr, _) = rt.block_on(start_http1_server(|req| async move {
-        let path = req.uri().path().to_string();
-        if path == "/echo" {
-            let method = req.method().as_str().to_string();
-            let custom = req
-                .headers()
-                .get("x-test")
-                .and_then(|v| v.to_str().ok())
-                .unwrap_or("")
-                .to_string();
-            let body = req.into_body().collect().await.unwrap().to_bytes();
-            let resp_body = format!("{method}|{custom}|{}", String::from_utf8_lossy(&body));
-            return Ok(Response::builder()
+    let bin_payload: Vec<u8> = vec![
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0xFF, 0xFE, 0x80, 0x00, 0x01,
+    ];
+    let bin_for_srv = bin_payload.clone();
+
+    // Cert SAN intentionally does NOT include 127.0.0.1 to prove LAN IP roaming works with SPKI pinning!
+    let (addr, expected_pin, accepts) = rt.block_on(start_tls_server(
+        vec!["roaming-device.invalid".to_string()],
+        move |req| {
+            let bin = bin_for_srv.clone();
+            async move {
+                match req.uri().path() {
+                    "/v1/identity" => Ok(Response::builder()
+                        .status(StatusCode::OK)
+                        .body(Full::new(Bytes::from_static(b"{\"host\":\"dev1\"}")))
+                        .unwrap()),
+                    "/v1/screenshot" => Ok(Response::builder()
+                        .status(StatusCode::OK)
+                        .header("content-type", "image/png")
+                        .body(Full::new(Bytes::from(bin)))
+                        .unwrap()),
+                    _ => Ok(Response::builder()
+                        .status(StatusCode::OK)
+                        .body(Full::new(Bytes::from_static(b"ok")))
+                        .unwrap()),
+                }
+            }
+        },
+    ));
+
+    // 1. Sequential requests with matching pinned_pubkey succeed (HTTP/2.0) and reuse 1 pooled TLS connection
+    for (idx, path) in ["/v1/identity", "/v1/invoke", "/v1/screenshot"]
+        .iter()
+        .enumerate()
+    {
+        let mut spec = base_spec(&format!("https://{addr}{path}"));
+        spec.pinned_pubkey = Some(expected_pin.clone());
+        spec.connect_timeout_ms = Some(6111); // unique key for this test
+        let ev = collect_all_events(&spawn_request(spec), Duration::from_secs(5));
+        match ev.last().unwrap() {
+            Event::Done {
+                status,
+                body,
+                http_version,
+                peer_spki_pin,
+                ..
+            } => {
+                assert_eq!(*status, 200);
+                assert_eq!(http_version, "HTTP/2.0");
+                assert!(peer_spki_pin.is_none());
+                if idx == 2 {
+                    assert_eq!(body, &bin_payload, "binary screenshot body must stay byte-exact");
+                }
+            }
+            other => panic!("expected pinned Done on {path}, got {other:?}"),
+        }
+    }
+    assert_eq!(
+        accepts.load(Ordering::SeqCst),
+        1,
+        "pooled pinned TLS connection must be reused across sequential requests"
+    );
+
+    // 2. Wrong/rotated pinned_pubkey MUST fail TLS handshake with code = "tls"
+    let wrong_pin = format_spki_pin(b"completely-different-spki-public-key");
+    assert_ne!(wrong_pin, expected_pin);
+    let mut wrong_spec = base_spec(&format!("https://{addr}/v1/identity"));
+    wrong_spec.pinned_pubkey = Some(wrong_pin);
+    let ev_wrong = collect_all_events(&spawn_request(wrong_spec), Duration::from_secs(5));
+    match ev_wrong.last().unwrap() {
+        Event::Error { code, status, .. } => {
+            assert_eq!(code, "tls");
+            assert!(status.is_none());
+        }
+        other => panic!("expected tls error on pin mismatch, got {other:?}"),
+    }
+
+    // 3. Malformed pin fails pre-dispatch with code = "invalid_request" (zero new accepts)
+    let accepts_before = accepts.load(Ordering::SeqCst);
+    let mut bad_pin_spec = base_spec(&format!("https://{addr}/v1/identity"));
+    bad_pin_spec.pinned_pubkey = Some("sha256//not-valid".to_string());
+    let ev_bad = collect_all_events(&spawn_request(bad_pin_spec), Duration::from_secs(2));
+    assert!(matches!(
+        ev_bad.as_slice(),
+        [Event::Error { code, status: None, .. }] if code == "invalid_request"
+    ));
+
+    // 4. pinned_pubkey on plaintext http:// fails pre-dispatch with code = "invalid_request"
+    let mut http_pin_spec = base_spec(&format!("http://{addr}/v1/identity"));
+    http_pin_spec.pinned_pubkey = Some(expected_pin);
+    let ev_http = collect_all_events(&spawn_request(http_pin_spec), Duration::from_secs(2));
+    assert!(matches!(
+        ev_http.as_slice(),
+        [Event::Error { code, status: None, .. }] if code == "invalid_request"
+    ));
+    assert_eq!(accepts.load(Ordering::SeqCst), accepts_before);
+}
+
+#[test]
+fn test_capture_spki_pin_one_shot_unpooled_and_guards() {
+    let rt = runtime();
+    let (addr, expected_pin, accepts) = rt.block_on(start_tls_server(
+        vec!["unpaired-device.local".to_string()],
+        |_req| async move {
+            Ok(Response::builder()
                 .status(StatusCode::OK)
-                .header("x-resp", "ok")
-                .body(Full::new(Bytes::from(resp_body)))
-                .unwrap());
+                .body(Full::new(Bytes::from_static(b"{\"display_name\":\"Dev\"}")))
+                .unwrap())
+        },
+    ));
+
+    // 1. Valid capture_spki_pin probe returns exact peer_spki_pin and never touches GLOBAL_POOL
+    let unique_timeout = 98765u64;
+    let mut probe = base_spec(&format!("https://{addr}/v1/identity"));
+    probe.capture_spki_pin = true;
+    probe.follow_redirects = false;
+    probe.connect_timeout_ms = Some(unique_timeout);
+
+    let ev = collect_all_events(&spawn_request(probe.clone()), Duration::from_secs(5));
+    match ev.last().unwrap() {
+        Event::Done {
+            status,
+            body,
+            peer_spki_pin,
+            ..
+        } => {
+            assert_eq!(*status, 200);
+            assert_eq!(body, b"{\"display_name\":\"Dev\"}");
+            assert_eq!(peer_spki_pin.as_deref(), Some(expected_pin.as_str()));
         }
-        if path == "/err502" {
-            let big = vec![b'E'; 80_000];
-            return Ok(Response::builder()
-                .status(StatusCode::BAD_GATEWAY)
-                .body(Full::new(Bytes::from(big)))
-                .unwrap());
+        other => panic!("expected Done with peer_spki_pin, got {other:?}"),
+    }
+    assert!(
+        !global_pool().contains_connect_timeout(unique_timeout),
+        "capture_spki_pin MUST NOT insert any Client into GLOBAL_POOL"
+    );
+
+    // 2. Guard checks: Authorization, Proxy-Authorization, body, follow_redirects=true, pinned_pubkey, http://
+    let accepts_before = accepts.load(Ordering::SeqCst);
+
+    let mut with_auth = probe.clone();
+    with_auth
+        .headers
+        .insert("authorization", "Bearer secret".parse().unwrap());
+    let ev_auth = collect_all_events(&spawn_request(with_auth), Duration::from_secs(2));
+    assert!(matches!(
+        ev_auth.as_slice(),
+        [Event::Error { code, status: None, .. }] if code == "invalid_request"
+    ));
+
+    let mut with_proxy_auth = probe.clone();
+    with_proxy_auth
+        .headers
+        .insert("proxy-authorization", "Basic YWJj".parse().unwrap());
+    let ev_pauth = collect_all_events(&spawn_request(with_proxy_auth), Duration::from_secs(2));
+    assert!(matches!(
+        ev_pauth.as_slice(),
+        [Event::Error { code, status: None, .. }] if code == "invalid_request"
+    ));
+
+    let mut with_body = probe.clone();
+    with_body.body = RequestBody::Bytes(Bytes::from_static(b"nope"));
+    let ev_body = collect_all_events(&spawn_request(with_body), Duration::from_secs(2));
+    assert!(matches!(
+        ev_body.as_slice(),
+        [Event::Error { code, status: None, .. }] if code == "invalid_request"
+    ));
+
+    let mut with_redir = probe.clone();
+    with_redir.follow_redirects = true;
+    let ev_redir = collect_all_events(&spawn_request(with_redir), Duration::from_secs(2));
+    assert!(matches!(
+        ev_redir.as_slice(),
+        [Event::Error { code, status: None, .. }] if code == "invalid_request"
+    ));
+
+    let mut with_pin = probe.clone();
+    with_pin.pinned_pubkey = Some(expected_pin);
+    let ev_pin = collect_all_events(&spawn_request(with_pin), Duration::from_secs(2));
+    assert!(matches!(
+        ev_pin.as_slice(),
+        [Event::Error { code, status: None, .. }] if code == "invalid_request"
+    ));
+
+    let mut plain_http = probe;
+    plain_http.url = Url::parse(&format!("http://{addr}/v1/identity")).unwrap();
+    let ev_http = collect_all_events(&spawn_request(plain_http), Duration::from_secs(2));
+    assert!(matches!(
+        ev_http.as_slice(),
+        [Event::Error { code, status: None, .. }] if code == "invalid_request"
+    ));
+
+    assert_eq!(
+        accepts.load(Ordering::SeqCst),
+        accepts_before,
+        "rejected capture_spki_pin requests must never touch the network"
+    );
+}
+
+#[test]
+fn test_http1_echo_binary_and_non_2xx_streaming_capture() {
+    let rt = runtime();
+    let raw_bin: Vec<u8> = vec![0x89, 0x50, 0x4E, 0x47, 0x00, 0xFF, 0xFE, 0x80, 0x00];
+    let raw_bin_srv = raw_bin.clone();
+
+    let (addr, _) = rt.block_on(start_http1_server(move |req| {
+        let bin = raw_bin_srv.clone();
+        async move {
+            let path = req.uri().path().to_string();
+            if path == "/echo" {
+                let method = req.method().as_str().to_string();
+                let custom = req
+                    .headers()
+                    .get("x-test")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("")
+                    .to_string();
+                let body = req.into_body().collect().await.unwrap().to_bytes();
+                let resp_body = format!("{method}|{custom}|{}", String::from_utf8_lossy(&body));
+                return Ok(Response::builder()
+                    .status(StatusCode::OK)
+                    .header("x-resp", "ok")
+                    .body(Full::new(Bytes::from(resp_body)))
+                    .unwrap());
+            }
+            if path == "/bin" {
+                return Ok(Response::builder()
+                    .status(StatusCode::OK)
+                    .body(Full::new(Bytes::from(bin)))
+                    .unwrap());
+            }
+            if path == "/err502" {
+                let big = vec![b'E'; 80_000];
+                return Ok(Response::builder()
+                    .status(StatusCode::BAD_GATEWAY)
+                    .body(Full::new(Bytes::from(big)))
+                    .unwrap());
+            }
+            Ok(Response::builder()
+                .status(StatusCode::NOT_FOUND)
+                .body(Full::new(Bytes::from_static(b"not found")))
+                .unwrap())
         }
-        Ok(Response::builder()
-            .status(StatusCode::NOT_FOUND)
-            .body(Full::new(Bytes::from_static(b"not found")))
-            .unwrap())
     }));
 
     // 1. POST echo
@@ -145,8 +453,7 @@ fn test_http1_echo_and_non_2xx_streaming_capture() {
     spec.body = RequestBody::Bytes(Bytes::from_static(b"payload-123"));
     let req = spawn_request(spec);
     let events = collect_all_events(&req, Duration::from_secs(5));
-    let done = events.last().unwrap();
-    match done {
+    match events.last().unwrap() {
         Event::Done {
             status,
             body,
@@ -160,7 +467,19 @@ fn test_http1_echo_and_non_2xx_streaming_capture() {
         other => panic!("expected Done, got {other:?}"),
     }
 
-    // 2. Non-2xx with stream_mode="lines" captures up to 65536 bytes in done.body
+    // 2. Binary chunks mode preserves non-UTF-8 bytes verbatim
+    let mut bin_spec = base_spec(&format!("http://{addr}/bin"));
+    bin_spec.stream_mode = Some(StreamMode::Chunks);
+    let ev_bin = collect_all_events(&spawn_request(bin_spec), Duration::from_secs(5));
+    let mut collected = Vec::new();
+    for e in &ev_bin {
+        if let Event::Chunk { data } = e {
+            collected.extend_from_slice(data);
+        }
+    }
+    assert_eq!(collected, raw_bin);
+
+    // 3. Non-2xx with stream_mode="lines" captures up to 65536 bytes in done.body
     let mut err_spec = base_spec(&format!("http://{addr}/err502"));
     err_spec.stream_mode = Some(StreamMode::Lines);
     let req2 = spawn_request(err_spec);
@@ -183,69 +502,24 @@ fn test_http1_echo_and_non_2xx_streaming_capture() {
 
 #[test]
 fn test_http2_tls_allow_insecure_and_http1_only() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
-
-    let cert = rcgen::generate_simple_self_signed(vec![
-        "127.0.0.1".to_string(),
-        "localhost".to_string(),
-    ])
-    .expect("generate self-signed cert");
-    let cert_der = rustls_pki_types::CertificateDer::from(cert.cert);
-    let key_der = rustls_pki_types::PrivateKeyDer::Pkcs8(
-        rustls_pki_types::PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der()),
-    );
-
-    let mut tls_cfg = rustls::ServerConfig::builder()
-        .with_no_client_auth()
-        .with_single_cert(vec![cert_der], key_der)
-        .expect("server tls config");
-    tls_cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
-    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(tls_cfg));
-
     let rt = runtime();
-    let addr = rt.block_on(async move {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            loop {
-                let Ok((tcp, _)) = listener.accept().await else {
-                    break;
-                };
-                let acceptor = acceptor.clone();
-                tokio::spawn(async move {
-                    let Ok(tls_stream) = acceptor.accept(tcp).await else {
-                        return;
-                    };
-                    let io = TokioIo::new(tls_stream);
-                    let svc = service_fn(|req: Request<Incoming>| async move {
-                        let ver = format!("{:?}", req.version());
-                        Ok::<_, Infallible>(
-                            Response::builder()
-                                .status(StatusCode::OK)
-                                .body(Full::new(Bytes::from(ver)))
-                                .unwrap(),
-                        )
-                    });
-                    let _ = AutoBuilder::new(TokioExecutor::new())
-                        .serve_connection(io, svc)
-                        .await;
-                });
-            }
-        });
-        addr
-    });
+    let (addr, _, _) = rt.block_on(start_tls_server(
+        vec!["127.0.0.1".to_string(), "localhost".to_string()],
+        |req| async move {
+            let ver = format!("{:?}", req.version());
+            Ok(Response::builder()
+                .status(StatusCode::OK)
+                .body(Full::new(Bytes::from(ver)))
+                .unwrap())
+        },
+    ));
 
     // 1. allow_insecure = false must reject self-signed cert with tls error
     let spec_strict = base_spec(&format!("https://{addr}/"));
     let req_strict = spawn_request(spec_strict);
     let ev_strict = collect_all_events(&req_strict, Duration::from_secs(5));
     match ev_strict.last().unwrap() {
-        Event::Error { code, .. } => {
-            assert!(
-                code == "tls" || code == "connect" || code == "request",
-                "unexpected error code for invalid cert: {code}"
-            );
-        }
+        Event::Error { code, .. } => assert_eq!(code, "tls"),
         other => panic!("expected TLS error, got {other:?}"),
     }
 
@@ -296,7 +570,6 @@ fn test_sse_lines_multibyte_utf8_and_crlf_split_across_chunks() {
             let (stream, _) = listener.accept().await.unwrap();
             let io = TokioIo::new(stream);
             let svc = service_fn(|_req: Request<Incoming>| async move {
-                // Deliberately split 3-byte Chinese "中文", 4-byte emoji "🚀", and "\r\n" across frames.
                 let line1 = "data: 你好中文🚀\r\n".as_bytes().to_vec();
                 let line2 = "data: second-line\n".as_bytes().to_vec();
                 let trailing = "data: trailing-no-newline".as_bytes().to_vec();
@@ -610,9 +883,6 @@ fn test_max_bytes_content_length_header_rejection_and_stream_abort() {
     let rt = runtime();
     let dir = TempDir::new().unwrap();
 
-    // Server supporting both:
-    // 1. /header-too-big: declares Content-Length: 999999 with an empty/stalled stream
-    // 2. /chunked-too-big: streams 128 KiB chunked WITHOUT Content-Length header
     let addr = rt.block_on(async {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -626,14 +896,12 @@ fn test_max_bytes_content_length_header_rejection_and_stream_abort() {
                             tokio::sync::mpsc::channel::<Result<Frame<Bytes>, Infallible>>(16);
                         let mut builder = Response::builder().status(StatusCode::OK);
                         if path == "/header-too-big" {
-                            // Declared Content-Length: 999999; stalls if client fails to reject on header!
                             builder = builder.header("content-length", "999999");
                             tokio::spawn(async move {
                                 let _keep = tx;
                                 tokio::time::sleep(Duration::from_secs(10)).await;
                             });
                         } else {
-                            // Chunked without Content-Length
                             tokio::spawn(async move {
                                 for _ in 0..8 {
                                     if tx
@@ -658,7 +926,6 @@ fn test_max_bytes_content_length_header_rejection_and_stream_abort() {
         addr
     });
 
-    // 1. Immediate Content-Length header rejection (must finish fast, never wait 10s, never create .part)
     let hdr_out = dir.path().join("hdr_too_big.bin");
     let mut hdr_spec = base_spec(&format!("http://{addr}/header-too-big"));
     hdr_spec.output_path = Some(hdr_out.clone());
@@ -684,7 +951,6 @@ fn test_max_bytes_content_length_header_rejection_and_stream_abort() {
     }
     assert!(!hdr_out.exists());
 
-    // 2. Chunked stream exceeding max_bytes aborts and unlinks .part file
     let stream_out = dir.path().join("stream_too_big.bin");
     let mut stream_spec = base_spec(&format!("http://{addr}/chunked-too-big"));
     stream_spec.output_path = Some(stream_out.clone());
@@ -722,7 +988,6 @@ fn test_multipart_ordered_repeated_keys_streaming_retry_and_errors() {
     let rt = runtime();
     let dir = TempDir::new().unwrap();
 
-    // Two files: img1 is 130 KiB (spans >2x 64 KiB stream chunks), img2 is small custom-named JPEG
     let mut img1_bytes = b"PNG1-MARKER-".to_vec();
     img1_bytes.extend(std::iter::repeat(b'A').take(130 * 1024));
     img1_bytes.extend_from_slice(b"-PNG1-END");
@@ -772,7 +1037,6 @@ fn test_multipart_ordered_repeated_keys_streaming_retry_and_errors() {
         }
     }));
 
-    // 1. Ordered multipart with text + duplicate image[] file parts + pre-stream retry reconstruction
     let parts = vec![
         MultipartPart::Text {
             name: "model".to_string(),
@@ -787,7 +1051,7 @@ fn test_multipart_ordered_repeated_keys_streaming_retry_and_errors() {
         MultipartPart::File {
             name: "image[]".to_string(),
             file_path: img1_path.clone(),
-            filename: None, // defaults to UTF-8 basename "first.png"
+            filename: None,
             content_type: Some("image/png".to_string()),
         },
         MultipartPart::File {
@@ -806,22 +1070,19 @@ fn test_multipart_ordered_repeated_keys_streaming_retry_and_errors() {
 
     let req = spawn_request(spec);
     let events = collect_all_events(&req, Duration::from_secs(10));
-    assert_eq!(hits.load(Ordering::SeqCst), 2, "multipart must reconstruct on retry");
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        2,
+        "multipart must reconstruct on retry"
+    );
 
     match events.last().unwrap() {
         Event::Done { status, body, .. } => {
             assert_eq!(*status, 200);
             let text = String::from_utf8_lossy(body);
-            assert!(
-                text.starts_with("CT=multipart/form-data; boundary="),
-                "missing multipart Content-Type with boundary"
-            );
-            assert!(
-                !text.contains("CL=\n"),
-                "multipart with known lengths should carry Content-Length"
-            );
+            assert!(text.starts_with("CT=multipart/form-data; boundary="));
+            assert!(!text.contains("CL=\n"));
 
-            // Verify exact part order and duplicate image[] preservation
             let idx_model = text.find("name=\"model\"").expect("model part");
             let idx_prompt = text.find("name=\"prompt\"").expect("prompt part");
             let idx_img1 = text
@@ -842,7 +1103,6 @@ fn test_multipart_ordered_repeated_keys_streaming_retry_and_errors() {
         other => panic!("expected Done, got {other:?}"),
     }
 
-    // 2. Missing file returns "io" before dispatch (no server hit)
     let hits_before = hits.load(Ordering::SeqCst);
     let mut missing_spec = base_spec(&format!("http://{addr}/upload"));
     missing_spec.method = Method::POST;
@@ -853,16 +1113,12 @@ fn test_multipart_ordered_repeated_keys_streaming_retry_and_errors() {
         content_type: Some("image/png".to_string()),
     }]);
     let ev_missing = collect_all_events(&spawn_request(missing_spec), Duration::from_secs(3));
-    match ev_missing.as_slice() {
-        [Event::Error { code, status, .. }] => {
-            assert_eq!(code, "io");
-            assert!(status.is_none());
-        }
-        other => panic!("expected io error for missing file, got {other:?}"),
-    }
+    assert!(matches!(
+        ev_missing.as_slice(),
+        [Event::Error { code, status: None, .. }] if code == "io"
+    ));
     assert_eq!(hits.load(Ordering::SeqCst), hits_before);
 
-    // 3. Directory as file_path returns "io" before dispatch
     let mut dir_spec = base_spec(&format!("http://{addr}/upload"));
     dir_spec.method = Method::POST;
     dir_spec.body = RequestBody::Multipart(vec![MultipartPart::File {
@@ -877,7 +1133,6 @@ fn test_multipart_ordered_repeated_keys_streaming_retry_and_errors() {
         [Event::Error { code, status: None, .. }] if code == "io"
     ));
 
-    // 4. Invalid content_type MIME returns "invalid_request" before dispatch
     let mut bad_mime = base_spec(&format!("http://{addr}/upload"));
     bad_mime.method = Method::POST;
     bad_mime.body = RequestBody::Multipart(vec![MultipartPart::File {
@@ -892,7 +1147,6 @@ fn test_multipart_ordered_repeated_keys_streaming_retry_and_errors() {
         [Event::Error { code, status: None, .. }] if code == "invalid_request"
     ));
 
-    // 5. Caller-supplied Content-Type header rejected before dispatch
     let mut manual_ct = base_spec(&format!("http://{addr}/upload"));
     manual_ct.method = Method::POST;
     manual_ct
@@ -937,7 +1191,6 @@ fn test_follow_redirects_policy_and_pool_key_isolation() {
         }
     }));
 
-    // 1. follow_redirects = false returns raw 302 + Location without hitting /final
     let mut no_redir = base_spec(&format!("http://{addr}/redir"));
     no_redir.follow_redirects = false;
     no_redir.connect_timeout_ms = Some(7777);
@@ -959,7 +1212,6 @@ fn test_follow_redirects_policy_and_pool_key_isolation() {
     }
     assert_eq!(final_hits.load(Ordering::SeqCst), 0);
 
-    // 2. follow_redirects = true (same connect_timeout_ms!) must use distinct PoolKey and follow to /final
     let mut yes_redir = no_redir.clone();
     yes_redir.follow_redirects = true;
     let ev_yes = collect_all_events(&spawn_request(yes_redir), Duration::from_secs(5));
@@ -972,9 +1224,11 @@ fn test_follow_redirects_policy_and_pool_key_isolation() {
     }
     assert_eq!(final_hits.load(Ordering::SeqCst), 1);
 
-    // 3. Re-running follow_redirects = false still returns raw 302 (PoolKey isolation verified)
     let ev_no2 = collect_all_events(&spawn_request(no_redir), Duration::from_secs(5));
-    assert!(matches!(ev_no2.last(), Some(Event::Done { status: 302, .. })));
+    assert!(matches!(
+        ev_no2.last(),
+        Some(Event::Done { status: 302, .. })
+    ));
     assert_eq!(final_hits.load(Ordering::SeqCst), 1);
 }
 
@@ -1168,7 +1422,7 @@ fn test_pool_key_connection_reuse_and_lru_eviction() {
 
     let pool = ClientPool::new(32);
     for i in 1..=40u64 {
-        let key = PoolKey::from_params(None, true, false, false, true, Some(i)).unwrap();
+        let key = PoolKey::from_params(None, true, false, None, false, true, Some(i)).unwrap();
         pool.get_or_create(&key).unwrap();
     }
     assert_eq!(pool.len(), 32);

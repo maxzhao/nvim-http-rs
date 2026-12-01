@@ -4,7 +4,7 @@ use reqwest::Method;
 use std::path::PathBuf;
 use url::Url;
 
-pub const API_VERSION: u32 = 2;
+pub const API_VERSION: u32 = 3;
 pub const NON_2XX_CAPTURE_LIMIT: usize = 65_536;
 pub const BODY_UPLOAD_CHUNK_SIZE: usize = 65_536;
 
@@ -49,6 +49,8 @@ pub struct RequestSpec {
     pub proxy: Option<String>,
     pub no_proxy: bool,
     pub allow_insecure: bool,
+    pub pinned_pubkey: Option<String>,
+    pub capture_spki_pin: bool,
     pub http1_only: bool,
     pub compressed: Option<bool>,
     pub connect_timeout_ms: Option<u64>,
@@ -80,6 +82,7 @@ pub enum Event {
         bytes_written: u64,
         output_path: Option<String>,
         http_version: String,
+        peer_spki_pin: Option<String>,
     },
     Error {
         code: String,

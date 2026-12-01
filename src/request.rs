@@ -1,4 +1,4 @@
-use crate::pool::{global_pool, PoolKey};
+use crate::pool::{build_capture_spki_client, global_pool, PoolKey};
 use crate::runtime::runtime;
 use crate::spec::{
     http_version_str, normalize_headers, redact_error_message, validate_multipart_token, Event,
@@ -7,9 +7,12 @@ use crate::spec::{
 };
 use crate::wakeup;
 use futures_util::StreamExt;
-use reqwest::header::{ACCEPT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE};
+use reqwest::header::{
+    ACCEPT_ENCODING, AUTHORIZATION, CONTENT_LENGTH, CONTENT_TYPE, PROXY_AUTHORIZATION,
+};
 use reqwest::multipart::{Form, Part};
 use reqwest::{Body, Client, Response};
+use std::error::Error as StdError;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -167,22 +170,70 @@ impl Drop for RequestHandle {
     }
 }
 
-pub fn spawn_request(spec: RequestSpec) -> RequestHandle {
-    let pool_key = match PoolKey::from_params(
-        spec.proxy.as_deref(),
-        spec.no_proxy,
-        spec.allow_insecure,
-        spec.http1_only,
-        spec.follow_redirects,
-        spec.connect_timeout_ms,
-    ) {
-        Ok(k) => k,
-        Err(msg) => return RequestHandle::immediate_error("proxy", msg),
-    };
+fn validate_pin_and_capture_invariants(spec: &RequestSpec) -> Result<(), String> {
+    if spec.capture_spki_pin {
+        if spec.url.scheme() != "https" {
+            return Err("capture_spki_pin requires an https:// URL".to_string());
+        }
+        if spec.pinned_pubkey.is_some() {
+            return Err("capture_spki_pin cannot be combined with pinned_pubkey".to_string());
+        }
+        if spec.follow_redirects {
+            return Err("capture_spki_pin requires follow_redirects = false".to_string());
+        }
+        if !matches!(spec.body, RequestBody::None) {
+            return Err("capture_spki_pin does not allow a request body".to_string());
+        }
+        if spec.headers.contains_key(AUTHORIZATION)
+            || spec.headers.contains_key(PROXY_AUTHORIZATION)
+        {
+            return Err(
+                "capture_spki_pin forbids Authorization and Proxy-Authorization headers"
+                    .to_string(),
+            );
+        }
+    }
 
-    let client = match global_pool().get_or_create(&pool_key) {
-        Ok(c) => c,
-        Err((code, msg)) => return RequestHandle::immediate_error(code, msg),
+    if spec.pinned_pubkey.is_some() && spec.url.scheme() != "https" {
+        return Err("pinned_pubkey requires an https:// URL".to_string());
+    }
+
+    Ok(())
+}
+
+pub fn spawn_request(spec: RequestSpec) -> RequestHandle {
+    if let Err(msg) = validate_pin_and_capture_invariants(&spec) {
+        return RequestHandle::immediate_error("invalid_request", msg);
+    }
+
+    let (client, captured_pin) = if spec.capture_spki_pin {
+        match build_capture_spki_client(
+            spec.proxy.as_deref(),
+            spec.no_proxy,
+            spec.http1_only,
+            spec.connect_timeout_ms,
+        ) {
+            Ok((c, pin_slot)) => (c, Some(pin_slot)),
+            Err((code, msg)) => return RequestHandle::immediate_error(code, msg),
+        }
+    } else {
+        let pool_key = match PoolKey::from_params(
+            spec.proxy.as_deref(),
+            spec.no_proxy,
+            spec.allow_insecure,
+            spec.pinned_pubkey.as_deref(),
+            spec.http1_only,
+            spec.follow_redirects,
+            spec.connect_timeout_ms,
+        ) {
+            Ok(k) => k,
+            Err((code, msg)) => return RequestHandle::immediate_error(code, msg),
+        };
+
+        match global_pool().get_or_create(&pool_key) {
+            Ok(c) => (c, None),
+            Err((code, msg)) => return RequestHandle::immediate_error(code, msg),
+        }
     };
 
     let req_id = NEXT_REQ_ID.fetch_add(1, Ordering::Relaxed);
@@ -193,7 +244,7 @@ pub fn spawn_request(spec: RequestSpec) -> RequestHandle {
     let task_cancel = cancel_token.clone();
 
     let handle = runtime().spawn(async move {
-        execute_request(req_id, client, spec, task_state, task_cancel).await;
+        execute_request(req_id, client, spec, captured_pin, task_state, task_cancel).await;
     });
 
     RequestHandle {
@@ -259,26 +310,42 @@ where
     }
 }
 
+fn format_error_chain(err: &(dyn StdError + 'static)) -> String {
+    let mut parts = vec![err.to_string()];
+    let mut cur = err.source();
+    while let Some(src) = cur {
+        let s = src.to_string();
+        if parts.last().map_or(true, |prev| prev != &s) {
+            parts.push(s);
+        }
+        cur = src.source();
+    }
+    parts.join(": ")
+}
+
 fn classify_reqwest_error(err: &reqwest::Error, has_proxy: bool) -> &'static str {
     if err.is_timeout() {
         return "timeout";
     }
-    let msg = err.to_string().to_ascii_lowercase();
-    if has_proxy && (msg.contains("proxy") || msg.contains("socks")) {
+    let full_msg = format_error_chain(err).to_ascii_lowercase();
+    if has_proxy && (full_msg.contains("proxy") || full_msg.contains("socks")) {
         return "proxy";
     }
-    if msg.contains("tls")
-        || msg.contains("certificate")
-        || msg.contains("handshake")
-        || msg.contains("rustls")
-        || msg.contains("ssl")
+    if full_msg.contains("spki")
+        || full_msg.contains("certificate")
+        || full_msg.contains("tls")
+        || full_msg.contains("handshake")
+        || full_msg.contains("rustls")
+        || full_msg.contains("ssl")
+        || full_msg.contains("badsignature")
+        || full_msg.contains("invalid peer")
     {
         return "tls";
     }
-    if msg.contains("dns")
-        || msg.contains("lookup address")
-        || msg.contains("failed to lookup")
-        || msg.contains("no such host")
+    if full_msg.contains("dns")
+        || full_msg.contains("lookup address")
+        || full_msg.contains("failed to lookup")
+        || full_msg.contains("no such host")
     {
         return "dns";
     }
@@ -292,14 +359,22 @@ fn classify_reqwest_error(err: &reqwest::Error, has_proxy: bool) -> &'static str
 }
 
 fn is_retryable_reqwest_error(err: &reqwest::Error) -> bool {
+    let full_msg = format_error_chain(err).to_ascii_lowercase();
+    if full_msg.contains("spki")
+        || full_msg.contains("certificate")
+        || full_msg.contains("tls")
+        || full_msg.contains("handshake")
+        || full_msg.contains("rustls")
+    {
+        return false;
+    }
     if err.is_connect() || err.is_timeout() {
         return true;
     }
-    let msg = err.to_string().to_ascii_lowercase();
-    msg.contains("connection reset")
-        || msg.contains("connection closed before message completed")
-        || msg.contains("broken pipe")
-        || msg.contains("unexpected eof")
+    full_msg.contains("connection reset")
+        || full_msg.contains("connection closed before message completed")
+        || full_msg.contains("broken pipe")
+        || full_msg.contains("unexpected eof")
 }
 
 fn is_retryable_status(status: u16) -> bool {
@@ -523,6 +598,7 @@ async fn execute_request(
     req_id: u64,
     client: Client,
     spec: RequestSpec,
+    captured_pin: Option<Arc<Mutex<Option<String>>>>,
     state: Arc<RequestState>,
     cancel_token: CancellationToken,
 ) {
@@ -629,7 +705,7 @@ async fn execute_request(
                 let code = classify_reqwest_error(&err, has_proxy);
                 state.push_event(Event::Error {
                     code: code.to_string(),
-                    message: redact_error_message(&err.to_string()),
+                    message: redact_error_message(&format_error_chain(&err)),
                     status: None,
                 });
                 return;
@@ -736,7 +812,7 @@ async fn execute_request(
                 let code = classify_reqwest_error(&err, has_proxy);
                 state.push_event(Event::Error {
                     code: code.to_string(),
-                    message: redact_error_message(&err.to_string()),
+                    message: redact_error_message(&format_error_chain(&err)),
                     status: Some(status),
                 });
                 return;
@@ -858,6 +934,22 @@ async fn execute_request(
         final_output_path = Some(output_path.to_string_lossy().into_owned());
     }
 
+    let peer_spki_pin = match captured_pin {
+        Some(slot) => {
+            let captured = slot.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            if captured.is_none() {
+                state.push_event(Event::Error {
+                    code: "tls".to_string(),
+                    message: "failed to capture peer SPKI public key pin".to_string(),
+                    status: Some(status),
+                });
+                return;
+            }
+            captured
+        }
+        None => None,
+    };
+
     state.push_event(Event::Done {
         status,
         headers,
@@ -866,5 +958,6 @@ async fn execute_request(
         bytes_written,
         output_path: final_output_path,
         http_version,
+        peer_spki_pin,
     });
 }
