@@ -52,6 +52,36 @@ MAXA_HTTP_LIB="$PWD/target/release/libnvim_http.so" \
   nvim --headless -u NONE --cmd "luafile tests/nvim_headless_test.lua"
 ```
 
+## Local Build & Release Publishing
+
+Releases are built locally on each target host and published directly via `gh release` using `scripts/release.sh` (no GitHub Actions dependency):
+
+```bash
+# Stage host target binary + dist/SHA256SUMS and verify checksums
+./scripts/release.sh
+
+# Create or update a GitHub Release with the staged binary and SHA256SUMS
+./scripts/release.sh --publish v0.1.0
+
+# On an additional platform host (e.g., macOS / Windows / Android), append its
+# binary to an existing release while preserving previously uploaded assets:
+./scripts/release.sh --publish v0.1.0 --merge-existing
+```
+
+Canonical release asset filenames:
+
+| Target triple | Asset filename |
+| --- | --- |
+| `x86_64-unknown-linux-gnu` | `libnvim_http-x86_64-unknown-linux-gnu.so` |
+| `aarch64-unknown-linux-gnu` | `libnvim_http-aarch64-unknown-linux-gnu.so` |
+| `x86_64-unknown-linux-musl` | `libnvim_http-x86_64-unknown-linux-musl.so` |
+| `aarch64-unknown-linux-musl` | `libnvim_http-aarch64-unknown-linux-musl.so` |
+| `aarch64-linux-android` | `libnvim_http-aarch64-linux-android.so` |
+| `x86_64-apple-darwin` | `libnvim_http-x86_64-apple-darwin.dylib` |
+| `aarch64-apple-darwin` | `libnvim_http-aarch64-apple-darwin.dylib` |
+| `x86_64-pc-windows-msvc` | `nvim_http-x86_64-pc-windows-msvc.dll` |
+| `aarch64-pc-windows-msvc` | `nvim_http-aarch64-pc-windows-msvc.dll` |
+
 ## License
 
 Dual-licensed under either of:
