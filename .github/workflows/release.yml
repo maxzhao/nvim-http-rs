@@ -60,12 +60,12 @@ jobs:
             src_file: libnvim_http.so
             asset_name: libnvim_http-aarch64-linux-android.so
           - target: x86_64-apple-darwin
-            os: macos-14
+            os: macos-latest
             builder: cargo
             src_file: libnvim_http.dylib
             asset_name: libnvim_http-x86_64-apple-darwin.dylib
           - target: aarch64-apple-darwin
-            os: macos-14
+            os: macos-latest
             builder: cargo
             src_file: libnvim_http.dylib
             asset_name: libnvim_http-aarch64-apple-darwin.dylib
