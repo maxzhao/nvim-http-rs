@@ -1,4 +1,5 @@
 use crate::spec::{redact_error_message, validate_proxy_url};
+use reqwest::redirect::Policy as RedirectPolicy;
 use reqwest::{Client, ClientBuilder, Proxy};
 use std::collections::VecDeque;
 use std::sync::{Mutex, OnceLock};
@@ -12,6 +13,7 @@ pub struct PoolKey {
     pub no_proxy: bool,
     pub allow_insecure: bool,
     pub http1_only: bool,
+    pub follow_redirects: bool,
     pub connect_timeout_ms: Option<u64>,
 }
 
@@ -21,6 +23,7 @@ impl PoolKey {
         no_proxy: bool,
         allow_insecure: bool,
         http1_only: bool,
+        follow_redirects: bool,
         connect_timeout_ms: Option<u64>,
     ) -> Result<Self, String> {
         let effective_proxy = if no_proxy {
@@ -40,6 +43,7 @@ impl PoolKey {
             no_proxy: effective_no_proxy,
             allow_insecure,
             http1_only,
+            follow_redirects,
             connect_timeout_ms: normalized_connect_timeout,
         })
     }
@@ -106,10 +110,17 @@ impl ClientPool {
 }
 
 fn build_client(key: &PoolKey) -> Result<Client, (String, String)> {
+    let redirect_policy = if key.follow_redirects {
+        RedirectPolicy::limited(10)
+    } else {
+        RedirectPolicy::none()
+    };
+
     let mut builder = ClientBuilder::new()
         .tcp_nodelay(true)
         .tcp_keepalive(Duration::from_secs(60))
         .pool_idle_timeout(Duration::from_secs(90))
+        .redirect(redirect_policy)
         .use_rustls_tls();
 
     if key.no_proxy || key.proxy_url.is_none() {
@@ -118,7 +129,10 @@ fn build_client(key: &PoolKey) -> Result<Client, (String, String)> {
         let proxy = Proxy::all(proxy_url).map_err(|e| {
             (
                 "proxy".to_string(),
-                format!("invalid proxy configuration: {}", redact_error_message(&e.to_string())),
+                format!(
+                    "invalid proxy configuration: {}",
+                    redact_error_message(&e.to_string())
+                ),
             )
         })?;
         // Call no_proxy() first to strip any system env proxy before adding the explicit proxy.
@@ -147,7 +161,10 @@ fn build_client(key: &PoolKey) -> Result<Client, (String, String)> {
         };
         (
             code.to_string(),
-            format!("failed to build HTTP client: {}", redact_error_message(&e.to_string())),
+            format!(
+                "failed to build HTTP client: {}",
+                redact_error_message(&e.to_string())
+            ),
         )
     })
 }

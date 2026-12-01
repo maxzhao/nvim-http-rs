@@ -170,17 +170,10 @@ if [[ -n "$PUBLISH_TAG" && "$MERGE_EXISTING" -eq 1 ]]; then
   fi
 fi
 
-HOST_TRIPLE="$(detect_host_triple)"
-
 for triple in "${TARGETS[@]}"; do
   read -r src_name asset_name < <(artifact_mapping "$triple")
   echo "==> Building $triple -> $asset_name"
-
-  if [[ "$triple" == "$HOST_TRIPLE" ]]; then
-    cargo build --release --locked --target "$triple"
-  else
-    cargo build --release --locked --target "$triple"
-  fi
+  cargo build --release --locked --target "$triple"
 
   built_path="$ROOT_DIR/target/$triple/release/$src_name"
   [[ -f "$built_path" ]] || { echo "error: expected artifact missing: $built_path" >&2; exit 1; }

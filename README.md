@@ -5,11 +5,13 @@ In-process Rust HTTP/1.1, HTTP/2, and SSE native Lua module (`cdylib`) for Neovi
 ## Highlights
 
 - **Pure Lua-module C ABI (`luaopen_nvim_http`)**: Zero `nvim-oxi` dependency, zero Neovim C/libuv symbol coupling, and zero system OpenSSL (`native-tls`) linkage.
-- **Pooled HTTP/1.1 & HTTP/2 multiplexing**: Global thread-safe `reqwest::Client` LRU pool (capacity 32) keyed by `(proxy_url, no_proxy, allow_insecure, http1_only, connect_timeout_ms)` with strict proxy environment isolation (`ClientBuilder::no_proxy()` when direct).
+- **Pooled HTTP/1.1 & HTTP/2 multiplexing**: Global thread-safe `reqwest::Client` LRU pool (capacity 32) keyed by `(proxy_url, no_proxy, allow_insecure, http1_only, follow_redirects, connect_timeout_ms)` with strict proxy environment isolation (`ClientBuilder::no_proxy()` when direct) and per-request redirect policy (`limited(10)` vs `none()`).
 - **Zero-polling Unix wakeup**: Process-shared nonblocking self-pipe (`O_CLOEXEC | O_NONBLOCK`) via `wakeup_fd()` for `vim.uv.new_poll(fd)` integration on Linux/macOS/Android; returns `nil` on Windows for active-only timer polling.
 - **Streaming & out-of-heap file I/O**:
   - `body_path`: 64 KiB chunked streaming upload directly from disk.
+  - `multipart`: Ordered `multipart/form-data` streaming (preserving duplicate field names such as `image[]`, streaming file parts in 64 KiB chunks via `Part::stream_with_length`).
   - `output_path`: `0600` sibling `.part.<id>` streaming write + atomic rename on clean `2xx` EOF; non-`2xx` responses leave `output_path` untouched and capture up to `65536` bytes in `done.body`.
+  - `max_bytes`: Enforced both immediately on response `Content-Length` headers and on cumulative streamed response bytes.
   - `stream_mode = "lines"` / `"chunks"`: Multi-byte UTF-8 and CRLF-safe incremental line splitting across TCP/TLS chunks.
   - Automatic abort & `.part` cleanup on explicit `req:cancel()` or Lua garbage-collection (`impl Drop`).
 
@@ -19,7 +21,7 @@ In-process Rust HTTP/1.1, HTTP/2, and SSE native Lua module (`cdylib`) for Neovi
 local loader = assert(package.loadlib("/path/to/libnvim_http.so", "luaopen_nvim_http"))
 local http = loader()
 
-local ver = http.version()        -- { version = "0.1.0", api_version = 1 }
+local ver = http.version()        -- { version = "0.2.0", api_version = 2 }
 local wfd = http.wakeup_fd()      -- integer fd on Unix, nil on Windows
 local req = http.request({
   method = "POST",
@@ -27,6 +29,7 @@ local req = http.request({
   headers = { ["Content-Type"] = "application/json" },
   body = '{"stream":true}',
   stream_mode = "lines",          -- nil | "lines" | "chunks"
+  follow_redirects = true,        -- default true; set false to return raw 3xx + Location
   no_proxy = true,
   timeout_ms = 60000,
 })
@@ -61,11 +64,11 @@ Releases are built locally on each target host and published directly via `gh re
 ./scripts/release.sh
 
 # Create or update a GitHub Release with the staged binary and SHA256SUMS
-./scripts/release.sh --publish v0.1.0
+./scripts/release.sh --publish v0.2.0
 
 # On an additional platform host (e.g., macOS / Windows / Android), append its
 # binary to an existing release while preserving previously uploaded assets:
-./scripts/release.sh --publish v0.1.0 --merge-existing
+./scripts/release.sh --publish v0.2.0 --merge-existing
 ```
 
 Canonical release asset filenames:

@@ -1,7 +1,9 @@
 use crate::pool::{ClientPool, PoolKey};
 use crate::request::{spawn_request, RequestHandle};
 use crate::runtime::runtime;
-use crate::spec::{redact_error_message, Event, RequestBody, RequestSpec, StreamMode};
+use crate::spec::{
+    redact_error_message, Event, MultipartPart, RequestBody, RequestSpec, StreamMode, API_VERSION,
+};
 use crate::wakeup;
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full, StreamBody};
@@ -31,6 +33,7 @@ fn base_spec(url: &str) -> RequestSpec {
         body: RequestBody::None,
         output_path: None,
         stream_mode: None,
+        follow_redirects: true,
         proxy: None,
         no_proxy: false,
         allow_insecure: false,
@@ -93,6 +96,12 @@ where
     });
 
     (addr, accepts)
+}
+
+#[test]
+fn test_api_version_is_2() {
+    assert_eq!(API_VERSION, 2);
+    assert_eq!(env!("CARGO_PKG_VERSION"), "0.2.0");
 }
 
 #[test]
@@ -176,8 +185,11 @@ fn test_http1_echo_and_non_2xx_streaming_capture() {
 fn test_http2_tls_allow_insecure_and_http1_only() {
     let _ = rustls::crypto::ring::default_provider().install_default();
 
-    let cert = rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_string(), "localhost".to_string()])
-        .expect("generate self-signed cert");
+    let cert = rcgen::generate_simple_self_signed(vec![
+        "127.0.0.1".to_string(),
+        "localhost".to_string(),
+    ])
+    .expect("generate self-signed cert");
     let cert_der = rustls_pki_types::CertificateDer::from(cert.cert);
     let key_der = rustls_pki_types::PrivateKeyDer::Pkcs8(
         rustls_pki_types::PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der()),
@@ -296,8 +308,6 @@ fn test_sse_lines_multibyte_utf8_and_crlf_split_across_chunks() {
                 let (tx, rx) =
                     tokio::sync::mpsc::channel::<Result<Frame<Bytes>, Infallible>>(64);
                 tokio::spawn(async move {
-                    // Send 1 byte at a time for first 25 bytes (splits every UTF-8 char and \r\n),
-                    // then small chunks.
                     for &b in &payload[..25] {
                         let _ = tx.send(Ok(Frame::data(Bytes::copy_from_slice(&[b])))).await;
                         tokio::time::sleep(Duration::from_millis(1)).await;
@@ -343,7 +353,10 @@ fn test_sse_lines_multibyte_utf8_and_crlf_split_across_chunks() {
             "data: trailing-no-newline",
         ]
     );
-    assert!(matches!(events.first(), Some(Event::Headers { status: 200, .. })));
+    assert!(matches!(
+        events.first(),
+        Some(Event::Headers { status: 200, .. })
+    ));
     assert!(matches!(
         events.last(),
         Some(Event::Done { status: 200, body, .. }) if body.is_empty()
@@ -354,7 +367,6 @@ fn test_sse_lines_multibyte_utf8_and_crlf_split_across_chunks() {
 fn test_proxy_http_socks5_no_proxy_isolation_and_malformed_proxy() {
     let rt = runtime();
 
-    // Origin HTTP server
     let (origin_addr, _) = rt.block_on(start_http1_server(|_req| async move {
         Ok(Response::builder()
             .status(StatusCode::OK)
@@ -362,7 +374,6 @@ fn test_proxy_http_socks5_no_proxy_isolation_and_malformed_proxy() {
             .unwrap())
     }));
 
-    // 1. Set bogus proxy env vars; direct request (proxy=None) and no_proxy=true MUST ignore them.
     std::env::set_var("HTTP_PROXY", "http://127.0.0.1:1");
     std::env::set_var("HTTPS_PROXY", "http://127.0.0.1:1");
     std::env::set_var("ALL_PROXY", "socks5://127.0.0.1:1");
@@ -385,7 +396,6 @@ fn test_proxy_http_socks5_no_proxy_isolation_and_malformed_proxy() {
     let ev_np = collect_all_events(&req_np, Duration::from_secs(5));
     assert!(matches!(ev_np.last(), Some(Event::Done { status: 200, .. })));
 
-    // 2. HTTP forward proxy
     let http_proxy_hits = Arc::new(AtomicUsize::new(0));
     let http_proxy_hits_srv = Arc::clone(&http_proxy_hits);
     let (proxy_addr, _) = rt.block_on(start_http1_server(move |_req| {
@@ -412,7 +422,6 @@ fn test_proxy_http_socks5_no_proxy_isolation_and_malformed_proxy() {
     }
     assert_eq!(http_proxy_hits.load(Ordering::SeqCst), 1);
 
-    // 3. Minimal SOCKS5 proxy (RFC 1928 no-auth CONNECT)
     let socks_hits = Arc::new(AtomicUsize::new(0));
     let socks_hits_srv = Arc::clone(&socks_hits);
     let socks_addr = rt.block_on(async move {
@@ -480,15 +489,19 @@ fn test_proxy_http_socks5_no_proxy_isolation_and_malformed_proxy() {
     }
     assert_eq!(socks_hits.load(Ordering::SeqCst), 1);
 
-    // 4. Malformed proxy URL returns immediate structured "proxy" error before dispatch
     let mut bad_proxy_spec = base_spec(&format!("http://{origin_addr}/badproxy"));
     bad_proxy_spec.proxy = Some("ftp://user:secretpass@127.0.0.1:8080".to_string());
     let req_bad = spawn_request(bad_proxy_spec);
     let ev_bad = collect_all_events(&req_bad, Duration::from_secs(2));
     match ev_bad.as_slice() {
-        [Event::Error { code, message }] => {
+        [Event::Error {
+            code,
+            message,
+            status,
+        }] => {
             assert_eq!(code, "proxy");
             assert!(!message.contains("secretpass"));
+            assert!(status.is_none());
         }
         other => panic!("expected single proxy error event, got {other:?}"),
     }
@@ -503,7 +516,6 @@ fn test_body_path_output_path_permissions_and_non_2xx_safety() {
     let rt = runtime();
     let dir = TempDir::new().unwrap();
 
-    // 256 KiB upload payload
     let upload_data: Vec<u8> = (0..(256 * 1024)).map(|i| (i % 251) as u8).collect();
     let upload_path = dir.path().join("upload.bin");
     std::fs::write(&upload_path, &upload_data).unwrap();
@@ -529,7 +541,6 @@ fn test_body_path_output_path_permissions_and_non_2xx_safety() {
             .unwrap())
     }));
 
-    // 1. body_path upload + output_path download on 2xx
     let out_path = dir.path().join("downloaded.bin");
     let mut spec = base_spec(&format!("http://{addr}/echo-bin"));
     spec.method = Method::POST;
@@ -564,7 +575,6 @@ fn test_body_path_output_path_permissions_and_non_2xx_safety() {
         assert_eq!(mode, 0o600, "output file should preserve 0600 permissions");
     }
 
-    // No leftover .part files
     let part_files: Vec<_> = std::fs::read_dir(dir.path())
         .unwrap()
         .filter_map(|e| e.ok())
@@ -572,7 +582,6 @@ fn test_body_path_output_path_permissions_and_non_2xx_safety() {
         .collect();
     assert!(part_files.is_empty());
 
-    // 2. Non-2xx with output_path MUST NOT create output_path and MUST capture body in done.body
     let fail_out = dir.path().join("should_not_exist.bin");
     let mut fail_spec = base_spec(&format!("http://{addr}/fail404"));
     fail_spec.output_path = Some(fail_out.clone());
@@ -597,32 +606,105 @@ fn test_body_path_output_path_permissions_and_non_2xx_safety() {
 }
 
 #[test]
-fn test_max_bytes_abort_and_part_cleanup() {
+fn test_max_bytes_content_length_header_rejection_and_stream_abort() {
     let rt = runtime();
     let dir = TempDir::new().unwrap();
-    let out_path = dir.path().join("too_big.bin");
 
-    let (addr, _) = rt.block_on(start_http1_server(|_req| async move {
-        let big = vec![b'X'; 256 * 1024];
-        Ok(Response::builder()
-            .status(StatusCode::OK)
-            .body(Full::new(Bytes::from(big)))
-            .unwrap())
-    }));
+    // Server supporting both:
+    // 1. /header-too-big: declares Content-Length: 999999 with an empty/stalled stream
+    // 2. /chunked-too-big: streams 128 KiB chunked WITHOUT Content-Length header
+    let addr = rt.block_on(async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let io = TokioIo::new(stream);
+                    let svc = service_fn(|req: Request<Incoming>| async move {
+                        let path = req.uri().path().to_string();
+                        let (tx, rx) =
+                            tokio::sync::mpsc::channel::<Result<Frame<Bytes>, Infallible>>(16);
+                        let mut builder = Response::builder().status(StatusCode::OK);
+                        if path == "/header-too-big" {
+                            // Declared Content-Length: 999999; stalls if client fails to reject on header!
+                            builder = builder.header("content-length", "999999");
+                            tokio::spawn(async move {
+                                let _keep = tx;
+                                tokio::time::sleep(Duration::from_secs(10)).await;
+                            });
+                        } else {
+                            // Chunked without Content-Length
+                            tokio::spawn(async move {
+                                for _ in 0..8 {
+                                    if tx
+                                        .send(Ok(Frame::data(Bytes::from(vec![b'X'; 16 * 1024]))))
+                                        .await
+                                        .is_err()
+                                    {
+                                        break;
+                                    }
+                                }
+                            });
+                        }
+                        let stream = futures_util::stream::unfold(rx, |mut rx| async move {
+                            rx.recv().await.map(|item| (item, rx))
+                        });
+                        Ok::<_, Infallible>(builder.body(StreamBody::new(stream)).unwrap())
+                    });
+                    let _ = http1::Builder::new().serve_connection(io, svc).await;
+                });
+            }
+        });
+        addr
+    });
 
-    let mut spec = base_spec(&format!("http://{addr}/big"));
-    spec.output_path = Some(out_path.clone());
-    spec.max_bytes = Some(32 * 1024);
-
-    let req = spawn_request(spec);
-    let events = collect_all_events(&req, Duration::from_secs(5));
-    match events.last().unwrap() {
-        Event::Error { code, .. } => assert_eq!(code, "max_bytes"),
-        other => panic!("expected max_bytes error, got {other:?}"),
+    // 1. Immediate Content-Length header rejection (must finish fast, never wait 10s, never create .part)
+    let hdr_out = dir.path().join("hdr_too_big.bin");
+    let mut hdr_spec = base_spec(&format!("http://{addr}/header-too-big"));
+    hdr_spec.output_path = Some(hdr_out.clone());
+    hdr_spec.max_bytes = Some(1024);
+    let started = Instant::now();
+    let req_hdr = spawn_request(hdr_spec);
+    let ev_hdr = collect_all_events(&req_hdr, Duration::from_secs(3));
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "header rejection must abort immediately without waiting for body"
+    );
+    match ev_hdr.last().unwrap() {
+        Event::Error {
+            code,
+            message,
+            status,
+        } => {
+            assert_eq!(code, "max_bytes");
+            assert_eq!(message, "body exceeds 1024 bytes");
+            assert_eq!(*status, Some(200));
+        }
+        other => panic!("expected max_bytes header error, got {other:?}"),
     }
+    assert!(!hdr_out.exists());
 
-    assert!(!out_path.exists());
-    // Allow brief settle for async task drop
+    // 2. Chunked stream exceeding max_bytes aborts and unlinks .part file
+    let stream_out = dir.path().join("stream_too_big.bin");
+    let mut stream_spec = base_spec(&format!("http://{addr}/chunked-too-big"));
+    stream_spec.output_path = Some(stream_out.clone());
+    stream_spec.max_bytes = Some(32 * 1024);
+    let req_stream = spawn_request(stream_spec);
+    let ev_stream = collect_all_events(&req_stream, Duration::from_secs(5));
+    match ev_stream.last().unwrap() {
+        Event::Error {
+            code,
+            message,
+            status,
+        } => {
+            assert_eq!(code, "max_bytes");
+            assert_eq!(message, "body exceeds 32768 bytes");
+            assert_eq!(*status, Some(200));
+        }
+        other => panic!("expected max_bytes stream error, got {other:?}"),
+    }
+    assert!(!stream_out.exists());
+
     std::thread::sleep(Duration::from_millis(30));
     let part_files: Vec<_> = std::fs::read_dir(dir.path())
         .unwrap()
@@ -633,6 +715,267 @@ fn test_max_bytes_abort_and_part_cleanup() {
         part_files.is_empty(),
         "expected all .part files cleaned up, found {part_files:?}"
     );
+}
+
+#[test]
+fn test_multipart_ordered_repeated_keys_streaming_retry_and_errors() {
+    let rt = runtime();
+    let dir = TempDir::new().unwrap();
+
+    // Two files: img1 is 130 KiB (spans >2x 64 KiB stream chunks), img2 is small custom-named JPEG
+    let mut img1_bytes = b"PNG1-MARKER-".to_vec();
+    img1_bytes.extend(std::iter::repeat(b'A').take(130 * 1024));
+    img1_bytes.extend_from_slice(b"-PNG1-END");
+    let img1_path = dir.path().join("first.png");
+    std::fs::write(&img1_path, &img1_bytes).unwrap();
+
+    let img2_bytes = b"JPG2-MARKER-PAYLOAD-END".to_vec();
+    let img2_path = dir.path().join("second.jpg");
+    std::fs::write(&img2_path, &img2_bytes).unwrap();
+
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_srv = Arc::clone(&hits);
+
+    let (addr, _) = rt.block_on(start_http1_server(move |req| {
+        let hits = Arc::clone(&hits_srv);
+        async move {
+            let n = hits.fetch_add(1, Ordering::SeqCst) + 1;
+            let path = req.uri().path().to_string();
+            let ct = req
+                .headers()
+                .get("content-type")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_string();
+            let cl = req
+                .headers()
+                .get("content-length")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_string();
+            let body = req.into_body().collect().await.unwrap().to_bytes();
+
+            if path == "/upload-flaky" && n == 1 {
+                return Ok(Response::builder()
+                    .status(StatusCode::SERVICE_UNAVAILABLE)
+                    .body(Full::new(Bytes::from_static(b"retry me")))
+                    .unwrap());
+            }
+
+            let mut out = Vec::new();
+            out.extend_from_slice(format!("CT={ct}\nCL={cl}\n---\n").as_bytes());
+            out.extend_from_slice(&body);
+            Ok(Response::builder()
+                .status(StatusCode::OK)
+                .body(Full::new(Bytes::from(out)))
+                .unwrap())
+        }
+    }));
+
+    // 1. Ordered multipart with text + duplicate image[] file parts + pre-stream retry reconstruction
+    let parts = vec![
+        MultipartPart::Text {
+            name: "model".to_string(),
+            value: b"gpt-image-1".to_vec(),
+            content_type: None,
+        },
+        MultipartPart::Text {
+            name: "prompt".to_string(),
+            value: "画一只猫".as_bytes().to_vec(),
+            content_type: Some("text/plain; charset=utf-8".to_string()),
+        },
+        MultipartPart::File {
+            name: "image[]".to_string(),
+            file_path: img1_path.clone(),
+            filename: None, // defaults to UTF-8 basename "first.png"
+            content_type: Some("image/png".to_string()),
+        },
+        MultipartPart::File {
+            name: "image[]".to_string(),
+            file_path: img2_path.clone(),
+            filename: Some("override.jpg".to_string()),
+            content_type: Some("image/jpeg".to_string()),
+        },
+    ];
+
+    let mut spec = base_spec(&format!("http://{addr}/upload-flaky"));
+    spec.method = Method::POST;
+    spec.body = RequestBody::Multipart(parts.clone());
+    spec.retry = 1;
+    spec.retry_delay_ms = 20;
+
+    let req = spawn_request(spec);
+    let events = collect_all_events(&req, Duration::from_secs(10));
+    assert_eq!(hits.load(Ordering::SeqCst), 2, "multipart must reconstruct on retry");
+
+    match events.last().unwrap() {
+        Event::Done { status, body, .. } => {
+            assert_eq!(*status, 200);
+            let text = String::from_utf8_lossy(body);
+            assert!(
+                text.starts_with("CT=multipart/form-data; boundary="),
+                "missing multipart Content-Type with boundary"
+            );
+            assert!(
+                !text.contains("CL=\n"),
+                "multipart with known lengths should carry Content-Length"
+            );
+
+            // Verify exact part order and duplicate image[] preservation
+            let idx_model = text.find("name=\"model\"").expect("model part");
+            let idx_prompt = text.find("name=\"prompt\"").expect("prompt part");
+            let idx_img1 = text
+                .find("name=\"image[]\"; filename=\"first.png\"")
+                .expect("first image[] part");
+            let idx_img2 = text
+                .find("name=\"image[]\"; filename=\"override.jpg\"")
+                .expect("second image[] part");
+            assert!(idx_model < idx_prompt && idx_prompt < idx_img1 && idx_img1 < idx_img2);
+            assert!(text.contains("gpt-image-1"));
+            assert!(text.contains("画一只猫"));
+            assert!(text.contains("PNG1-MARKER-"));
+            assert!(text.contains("-PNG1-END"));
+            assert!(text.contains("JPG2-MARKER-PAYLOAD-END"));
+            assert!(text.contains("image/png"));
+            assert!(text.contains("image/jpeg"));
+        }
+        other => panic!("expected Done, got {other:?}"),
+    }
+
+    // 2. Missing file returns "io" before dispatch (no server hit)
+    let hits_before = hits.load(Ordering::SeqCst);
+    let mut missing_spec = base_spec(&format!("http://{addr}/upload"));
+    missing_spec.method = Method::POST;
+    missing_spec.body = RequestBody::Multipart(vec![MultipartPart::File {
+        name: "image[]".to_string(),
+        file_path: dir.path().join("does-not-exist.png"),
+        filename: None,
+        content_type: Some("image/png".to_string()),
+    }]);
+    let ev_missing = collect_all_events(&spawn_request(missing_spec), Duration::from_secs(3));
+    match ev_missing.as_slice() {
+        [Event::Error { code, status, .. }] => {
+            assert_eq!(code, "io");
+            assert!(status.is_none());
+        }
+        other => panic!("expected io error for missing file, got {other:?}"),
+    }
+    assert_eq!(hits.load(Ordering::SeqCst), hits_before);
+
+    // 3. Directory as file_path returns "io" before dispatch
+    let mut dir_spec = base_spec(&format!("http://{addr}/upload"));
+    dir_spec.method = Method::POST;
+    dir_spec.body = RequestBody::Multipart(vec![MultipartPart::File {
+        name: "image[]".to_string(),
+        file_path: dir.path().to_path_buf(),
+        filename: Some("dir.bin".to_string()),
+        content_type: None,
+    }]);
+    let ev_dir = collect_all_events(&spawn_request(dir_spec), Duration::from_secs(3));
+    assert!(matches!(
+        ev_dir.as_slice(),
+        [Event::Error { code, status: None, .. }] if code == "io"
+    ));
+
+    // 4. Invalid content_type MIME returns "invalid_request" before dispatch
+    let mut bad_mime = base_spec(&format!("http://{addr}/upload"));
+    bad_mime.method = Method::POST;
+    bad_mime.body = RequestBody::Multipart(vec![MultipartPart::File {
+        name: "image[]".to_string(),
+        file_path: img2_path,
+        filename: None,
+        content_type: Some("not a valid mime".to_string()),
+    }]);
+    let ev_mime = collect_all_events(&spawn_request(bad_mime), Duration::from_secs(3));
+    assert!(matches!(
+        ev_mime.as_slice(),
+        [Event::Error { code, status: None, .. }] if code == "invalid_request"
+    ));
+
+    // 5. Caller-supplied Content-Type header rejected before dispatch
+    let mut manual_ct = base_spec(&format!("http://{addr}/upload"));
+    manual_ct.method = Method::POST;
+    manual_ct
+        .headers
+        .insert("content-type", "application/json".parse().unwrap());
+    manual_ct.body = RequestBody::Multipart(parts);
+    let ev_ct = collect_all_events(&spawn_request(manual_ct), Duration::from_secs(3));
+    assert!(matches!(
+        ev_ct.as_slice(),
+        [Event::Error { code, status: None, .. }] if code == "invalid_request"
+    ));
+    assert_eq!(hits.load(Ordering::SeqCst), hits_before);
+}
+
+#[test]
+fn test_follow_redirects_policy_and_pool_key_isolation() {
+    let rt = runtime();
+    let final_hits = Arc::new(AtomicUsize::new(0));
+    let final_hits_srv = Arc::clone(&final_hits);
+
+    let (addr, _) = rt.block_on(start_http1_server(move |req| {
+        let final_hits = Arc::clone(&final_hits_srv);
+        async move {
+            match req.uri().path() {
+                "/redir" => Ok(Response::builder()
+                    .status(StatusCode::FOUND)
+                    .header("location", "/final")
+                    .body(Full::new(Bytes::from_static(b"redirecting")))
+                    .unwrap()),
+                "/final" => {
+                    final_hits.fetch_add(1, Ordering::SeqCst);
+                    Ok(Response::builder()
+                        .status(StatusCode::OK)
+                        .body(Full::new(Bytes::from_static(b"arrived")))
+                        .unwrap())
+                }
+                _ => Ok(Response::builder()
+                    .status(StatusCode::NOT_FOUND)
+                    .body(Full::new(Bytes::new()))
+                    .unwrap()),
+            }
+        }
+    }));
+
+    // 1. follow_redirects = false returns raw 302 + Location without hitting /final
+    let mut no_redir = base_spec(&format!("http://{addr}/redir"));
+    no_redir.follow_redirects = false;
+    no_redir.connect_timeout_ms = Some(7777);
+    let ev_no = collect_all_events(&spawn_request(no_redir.clone()), Duration::from_secs(5));
+    match ev_no.last().unwrap() {
+        Event::Done {
+            status,
+            headers,
+            body,
+            ..
+        } => {
+            assert_eq!(*status, 302);
+            assert!(headers
+                .iter()
+                .any(|(k, v)| k == "location" && v == "/final"));
+            assert_eq!(body, b"redirecting");
+        }
+        other => panic!("expected raw 302 Done, got {other:?}"),
+    }
+    assert_eq!(final_hits.load(Ordering::SeqCst), 0);
+
+    // 2. follow_redirects = true (same connect_timeout_ms!) must use distinct PoolKey and follow to /final
+    let mut yes_redir = no_redir.clone();
+    yes_redir.follow_redirects = true;
+    let ev_yes = collect_all_events(&spawn_request(yes_redir), Duration::from_secs(5));
+    match ev_yes.last().unwrap() {
+        Event::Done { status, body, .. } => {
+            assert_eq!(*status, 200);
+            assert_eq!(body, b"arrived");
+        }
+        other => panic!("expected 200 after redirect, got {other:?}"),
+    }
+    assert_eq!(final_hits.load(Ordering::SeqCst), 1);
+
+    // 3. Re-running follow_redirects = false still returns raw 302 (PoolKey isolation verified)
+    let ev_no2 = collect_all_events(&spawn_request(no_redir), Duration::from_secs(5));
+    assert!(matches!(ev_no2.last(), Some(Event::Done { status: 302, .. })));
+    assert_eq!(final_hits.load(Ordering::SeqCst), 1);
 }
 
 #[test]
@@ -687,14 +1030,12 @@ fn test_cancel_and_drop_abort_with_part_cleanup() {
         addr
     });
 
-    // 1. Explicit cancel()
     let out1 = dir.path().join("cancel_out.bin");
     let mut spec1 = base_spec(&format!("http://{addr}/stream"));
     spec1.output_path = Some(out1.clone());
     spec1.stream_mode = Some(StreamMode::Lines);
     let req1 = spawn_request(spec1);
 
-    // Wait until at least one line is received (meaning .part file is active)
     let deadline = Instant::now() + Duration::from_secs(3);
     let mut saw_line = false;
     while Instant::now() < deadline {
@@ -712,7 +1053,6 @@ fn test_cancel_and_drop_abort_with_part_cleanup() {
     assert!(req1.cancel());
     assert!(!req1.cancel(), "second cancel must return false");
 
-    // 2. Implicit Drop
     let out2 = dir.path().join("drop_out.bin");
     let mut spec2 = base_spec(&format!("http://{addr}/stream"));
     spec2.output_path = Some(out2.clone());
@@ -730,10 +1070,8 @@ fn test_cancel_and_drop_abort_with_part_cleanup() {
             }
             std::thread::sleep(Duration::from_millis(10));
         }
-        // req2 dropped here without explicit cancel()
     }
 
-    // Verify server detected both disconnects and no .part files remain
     let wait_disc = Instant::now() + Duration::from_secs(3);
     while Instant::now() < wait_disc && disconnects.load(Ordering::SeqCst) < 2 {
         std::thread::sleep(Duration::from_millis(15));
@@ -777,7 +1115,6 @@ fn test_bounded_pre_stream_retry_and_zero_retry() {
         }
     }));
 
-    // 1. retry = 0 must NOT retry (returns 503 on first attempt)
     let mut no_retry = base_spec(&format!("http://{addr}/flaky"));
     no_retry.method = Method::POST;
     no_retry.body = RequestBody::File(body_file.clone());
@@ -787,7 +1124,6 @@ fn test_bounded_pre_stream_retry_and_zero_retry() {
     assert!(matches!(ev0.last(), Some(Event::Done { status: 503, .. })));
     assert_eq!(hits.load(Ordering::SeqCst), 1);
 
-    // Reset counter; retry = 2 should succeed on 3rd attempt with full rewound body_path
     hits.store(0, Ordering::SeqCst);
     let mut with_retry = base_spec(&format!("http://{addr}/flaky"));
     with_retry.method = Method::POST;
@@ -817,10 +1153,9 @@ fn test_pool_key_connection_reuse_and_lru_eviction() {
             .unwrap())
     }));
 
-    // 5 sequential requests sharing the same PoolKey must reuse 1 TCP Keep-Alive connection
     for _ in 0..5 {
         let mut spec = base_spec(&format!("http://{addr}/ping"));
-        spec.connect_timeout_ms = Some(4321); // isolated key for this test
+        spec.connect_timeout_ms = Some(4321);
         let req = spawn_request(spec);
         let ev = collect_all_events(&req, Duration::from_secs(5));
         assert!(matches!(ev.last(), Some(Event::Done { status: 200, .. })));
@@ -831,10 +1166,9 @@ fn test_pool_key_connection_reuse_and_lru_eviction() {
         "expected single reused TCP connection across pooled requests"
     );
 
-    // LRU cap enforcement at 32
     let pool = ClientPool::new(32);
     for i in 1..=40u64 {
-        let key = PoolKey::from_params(None, true, false, false, Some(i)).unwrap();
+        let key = PoolKey::from_params(None, true, false, false, true, Some(i)).unwrap();
         pool.get_or_create(&key).unwrap();
     }
     assert_eq!(pool.len(), 32);
@@ -844,7 +1178,8 @@ fn test_pool_key_connection_reuse_and_lru_eviction() {
 
 #[test]
 fn test_wakeup_pipe_and_credential_redaction() {
-    let redacted = redact_error_message("error connecting to https://alice:topsecret@example.com/v1");
+    let redacted =
+        redact_error_message("error connecting to https://alice:topsecret@example.com/v1");
     assert!(!redacted.contains("topsecret"));
     assert!(redacted.contains("https://***@example.com/v1"));
 
@@ -852,7 +1187,6 @@ fn test_wakeup_pipe_and_credential_redaction() {
     {
         let fd = wakeup::wakeup_fd().expect("unix must provide wakeup_fd");
         assert!(fd >= 0);
-        // Verify FD_CLOEXEC and O_NONBLOCK flags
         let fd_flags = unsafe { libc::fcntl(fd as libc::c_int, libc::F_GETFD) };
         assert_ne!(fd_flags & libc::FD_CLOEXEC, 0);
         let fl_flags = unsafe { libc::fcntl(fd as libc::c_int, libc::F_GETFL) };

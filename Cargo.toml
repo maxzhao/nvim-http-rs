@@ -1,6 +1,6 @@
 [package]
 name = "nvim-http-rs"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 rust-version = "1.88"
 description = "In-process Rust HTTP/SSE cdylib module for Neovim (LuaJIT / Lua 5.1) powered by mlua, tokio, and reqwest/rustls"
@@ -25,7 +25,7 @@ lua51 = ["mlua/lua51", "mlua/module"]
 bytes = "1"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 mlua = { version = "0.12", default-features = false }
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots", "rustls-tls-native-roots", "http2", "stream", "socks", "gzip", "brotli", "charset"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots", "rustls-tls-native-roots", "http2", "multipart", "stream", "socks", "gzip", "brotli", "charset"] }
 tokio = { version = "1", features = ["rt-multi-thread", "fs", "io-util", "time", "sync", "macros"] }
 tokio-util = { version = "0.7", features = ["io"] }
 url = "2"

@@ -1,4 +1,4 @@
--- Headless Neovim integration test for nvim-http-rs
+-- Headless Neovim integration test for nvim-http-rs v0.2.0 (api_version = 2)
 -- Run:
 --   MAXA_HTTP_LIB=/path/to/libnvim_http.so nvim --headless -u NONE --cmd "luafile tests/nvim_headless_test.lua"
 
@@ -30,10 +30,10 @@ assert_true(type(loader) == "function", "package.loadlib failed: " .. tostring(l
 local mod = loader()
 assert_true(type(mod) == "table", "module must return a table")
 
--- 1. Check version()
+-- 1. Check version() -> v0.2.0, api_version = 2
 local ver = mod.version()
-assert_eq(ver.api_version, 1, "version.api_version")
-assert_true(type(ver.version) == "string" and ver.version ~= "", "version.version non-empty")
+assert_eq(ver.api_version, 2, "version.api_version")
+assert_eq(ver.version, "0.2.0", "version.version")
 print(string.format("OK version(): %s (api_version=%d)", ver.version, ver.api_version))
 
 -- 2. Check wakeup_fd() and bind vim.uv.new_poll (zero polling timers!)
@@ -72,7 +72,6 @@ local function start_req(spec, on_event)
   local id = next_id
   local req = mod.request(spec)
   active[id] = { req = req, on_event = on_event }
-  -- Drain any immediate synchronous error event if already queued
   vim.schedule(dispatch_events)
   return req, id
 end
@@ -90,23 +89,21 @@ server:listen(128, function(err)
   local client = assert(uv.new_tcp())
   server:accept(client)
   local buf = ""
-  client:read_start(function(rerr, chunk)
-    if rerr or not chunk then
-      if not client:is_closing() then
-        client:close()
-      end
-      return
-    end
-    buf = buf .. chunk
-    local hdr_end = buf:find("\r\n\r\n", 1, true)
-    if not hdr_end then
-      return
-    end
-    client:read_stop()
-    local req_head = buf:sub(1, hdr_end - 1)
-    local req_line = req_head:match("^([^\r\n]+)") or ""
-    local path = req_line:match("^%u+%s+([^%s]+)") or "/"
+  local hdr_done = false
+  local req_head = ""
+  local path = "/"
+  local expected_len = 0
+  local body_start = 1
 
+  local function finish_headers()
+    hdr_done = true
+    local req_line = req_head:match("^([^\r\n]+)") or ""
+    path = req_line:match("^%u+%s+([^%s]+)") or "/"
+    local cl_str = req_head:lower():match("content%-length:%s*(%d+)")
+    expected_len = tonumber(cl_str) or 0
+  end
+
+  local function handle_request(req_body)
     if path == "/headers" then
       local body = req_head
       local resp = table.concat({
@@ -122,6 +119,54 @@ server:listen(128, function(err)
           client:close()
         end
       end)
+    elseif path == "/multipart" then
+      local ct = req_head:match("[Cc]ontent%-[Tt]ype:%s*([^\r\n]+)") or ""
+      local body = "CT=" .. ct .. "\n---\n" .. req_body
+      local resp = table.concat({
+        "HTTP/1.1 200 OK",
+        "Content-Type: text/plain",
+        "Content-Length: " .. tostring(#body),
+        "Connection: close",
+        "",
+        body,
+      }, "\r\n")
+      client:write(resp, function()
+        if not client:is_closing() then
+          client:close()
+        end
+      end)
+    elseif path == "/redir" then
+      local resp = table.concat({
+        "HTTP/1.1 302 Found",
+        "Location: /final",
+        "Content-Length: 4",
+        "Connection: close",
+        "",
+        "jump",
+      }, "\r\n")
+      client:write(resp, function()
+        if not client:is_closing() then
+          client:close()
+        end
+      end)
+    elseif path == "/final" then
+      local body = "reached-final"
+      local resp = table.concat({
+        "HTTP/1.1 200 OK",
+        "Content-Type: text/plain",
+        "Content-Length: " .. tostring(#body),
+        "Connection: close",
+        "",
+        body,
+      }, "\r\n")
+      client:write(resp, function()
+        if not client:is_closing() then
+          client:close()
+        end
+      end)
+    elseif path == "/too-large-hdr" then
+      -- Advertise huge Content-Length without sending body; client must reject immediately on header!
+      client:write("HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: 999999\r\nConnection: close\r\n\r\n")
     elseif path:match("^/sse/") then
       local id = path:match("^/sse/(%d+)") or "0"
       client:write(
@@ -199,6 +244,30 @@ server:listen(128, function(err)
           client:close()
         end
       end)
+    end
+  end
+
+  client:read_start(function(rerr, chunk)
+    if rerr or not chunk then
+      if not client:is_closing() then
+        client:close()
+      end
+      return
+    end
+    buf = buf .. chunk
+    if not hdr_done then
+      local hdr_end = buf:find("\r\n\r\n", 1, true)
+      if not hdr_end then
+        return
+      end
+      req_head = buf:sub(1, hdr_end - 1)
+      body_start = hdr_end + 4
+      finish_headers()
+    end
+    if (#buf - body_start + 1) >= expected_len then
+      client:read_stop()
+      local req_body = buf:sub(body_start, body_start + expected_len - 1)
+      handle_request(req_body)
     end
   end)
 end)
@@ -309,9 +378,127 @@ local mem_delta_kb = mem_peak_kb - mem_before_kb
 assert_true(mem_delta_kb < 4096, string.format("LuaJIT GC memory spike too high: %.1f KiB", mem_delta_kb))
 print(string.format("OK Test C: 20 MiB output_path streamed cleanly (LuaJIT GC delta: %.1f KiB)", mem_delta_kb))
 
+-- Test D: Ordered multipart/form-data with repeated image[] file parts + manual Content-Type rejection + missing file io error
+local f1 = tmp_dir .. "/a.png"
+local f2 = tmp_dir .. "/b.jpg"
+vim.fn.writefile({ "PNG-DATA-ONE" }, f1, "b")
+vim.fn.writefile({ "JPG-DATA-TWO" }, f2, "b")
+
+local mp_done = nil
+start_req({
+  method = "POST",
+  url = base_url .. "/multipart",
+  no_proxy = true,
+  multipart = {
+    { name = "model", value = "gpt-image-1" },
+    { name = "image[]", file_path = f1, content_type = "image/png" },
+    { name = "image[]", file_path = f2, filename = "custom-b.jpg", content_type = "image/jpeg" },
+  },
+}, function(ev)
+  if ev.type == "done" then
+    mp_done = ev
+  elseif ev.type == "error" then
+    fail("multipart request failed: " .. vim.inspect(ev))
+  end
+end)
+assert_true(vim.wait(5000, function() return mp_done ~= nil end, 10), "multipart timeout")
+assert_eq(mp_done.status, 200, "multipart status")
+assert_true(mp_done.body:find("CT=multipart/form%-data; boundary=", 1) ~= nil, "multipart boundary header")
+local pos_m = mp_done.body:find('name="model"', 1, true)
+local pos_1 = mp_done.body:find('name="image[]"; filename="a.png"', 1, true)
+local pos_2 = mp_done.body:find('name="image[]"; filename="custom-b.jpg"', 1, true)
+assert_true(pos_m and pos_1 and pos_2 and pos_m < pos_1 and pos_1 < pos_2, "multipart part order preserved")
+assert_true(mp_done.body:find("PNG-DATA-ONE", 1, true) ~= nil, "first file content")
+assert_true(mp_done.body:find("JPG-DATA-TWO", 1, true) ~= nil, "second file content")
+
+-- Manual Content-Type rejected synchronously
+local ct_ok, ct_err = pcall(mod.request, {
+  method = "POST",
+  url = base_url .. "/multipart",
+  headers = { ["Content-Type"] = "application/json" },
+  multipart = { { name = "model", value = "x" } },
+})
+assert_eq(ct_ok, false, "manual Content-Type with multipart must be rejected")
+assert_true(tostring(ct_err):find("Content%-Type") ~= nil, "error mentions Content-Type")
+
+-- Missing file yields structured io error
+local missing_err = nil
+start_req({
+  method = "POST",
+  url = base_url .. "/multipart",
+  no_proxy = true,
+  multipart = {
+    { name = "image[]", file_path = tmp_dir .. "/nope.png" },
+  },
+}, function(ev)
+  if ev.type == "error" then
+    missing_err = ev
+  end
+end)
+assert_true(vim.wait(3000, function() return missing_err ~= nil end, 10), "missing file error timeout")
+assert_eq(missing_err.code, "io", "missing file error code")
+print("OK Test D: ordered multipart (repeated image[]), manual Content-Type rejection, and missing-file io error")
+
+-- Test E: follow_redirects = false vs true
+local no_redir_done = nil
+start_req({
+  method = "GET",
+  url = base_url .. "/redir",
+  follow_redirects = false,
+  no_proxy = true,
+}, function(ev)
+  if ev.type == "done" then
+    no_redir_done = ev
+  elseif ev.type == "error" then
+    fail("no_redir error: " .. vim.inspect(ev))
+  end
+end)
+assert_true(vim.wait(5000, function() return no_redir_done ~= nil end, 10), "no_redir timeout")
+assert_eq(no_redir_done.status, 302, "follow_redirects=false returns 302")
+assert_eq(no_redir_done.headers["location"], "/final", "follow_redirects=false preserves Location")
+
+local yes_redir_done = nil
+start_req({
+  method = "GET",
+  url = base_url .. "/redir",
+  follow_redirects = true,
+  no_proxy = true,
+}, function(ev)
+  if ev.type == "done" then
+    yes_redir_done = ev
+  elseif ev.type == "error" then
+    fail("yes_redir error: " .. vim.inspect(ev))
+  end
+end)
+assert_true(vim.wait(5000, function() return yes_redir_done ~= nil end, 10), "yes_redir timeout")
+assert_eq(yes_redir_done.status, 200, "follow_redirects=true follows to 200")
+assert_eq(yes_redir_done.body, "reached-final", "follow_redirects=true body")
+print("OK Test E: follow_redirects=false raw 302 + Location vs follow_redirects=true 200")
+
+-- Test F: Immediate Content-Length > max_bytes header rejection
+local hdr_max_out = tmp_dir .. "/too_big_hdr.bin"
+local hdr_max_err = nil
+start_req({
+  method = "GET",
+  url = base_url .. "/too-large-hdr",
+  output_path = hdr_max_out,
+  max_bytes = 512,
+  no_proxy = true,
+}, function(ev)
+  if ev.type == "error" then
+    hdr_max_err = ev
+  end
+end)
+assert_true(vim.wait(3000, function() return hdr_max_err ~= nil end, 10), "max_bytes header rejection timeout")
+assert_eq(hdr_max_err.code, "max_bytes", "max_bytes header error code")
+assert_eq(hdr_max_err.message, "body exceeds 512 bytes", "max_bytes header error message")
+assert_eq(hdr_max_err.status, 200, "max_bytes header error status")
+assert_eq(uv.fs_stat(hdr_max_out), nil, "output_path must not exist after max_bytes rejection")
+print("OK Test F: immediate Content-Length > max_bytes header rejection with status=200")
+
 vim.fn.delete(tmp_dir, "rf")
 
--- Test D: Malformed proxy structured error & cancel()
+-- Test G: Malformed proxy structured error & cancel()
 local proxy_err = nil
 start_req({
   method = "GET",
@@ -341,9 +528,9 @@ assert_true(vim.wait(3000, function() return cancel_lines >= 1 end, 10), "slow s
 assert_eq(slow_req:cancel(), true, "first cancel() returns true")
 assert_eq(slow_req:cancel(), false, "second cancel() returns false")
 active[slow_id] = nil
-print("OK Test D: malformed proxy error & cancel() verified")
+print("OK Test G: malformed proxy error & cancel() verified")
 
--- Test E: Leave an in-flight request open and exit via VimLeavePre cleanly
+-- Test H: Leave an in-flight request open and exit via VimLeavePre cleanly
 local _in_flight_on_exit = mod.request({
   method = "GET",
   url = base_url .. "/slow",
@@ -366,7 +553,7 @@ vim.api.nvim_create_autocmd("VimLeavePre", {
     if server and not server:is_closing() then
       server:close()
     end
-    print("OK Test E: VimLeavePre cleanup ran cleanly with in-flight request")
+    print("OK Test H: VimLeavePre cleanup ran cleanly with in-flight request")
   end,
 })
 

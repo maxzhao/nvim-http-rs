@@ -1,12 +1,14 @@
 use crate::pool::{global_pool, PoolKey};
 use crate::runtime::runtime;
 use crate::spec::{
-    http_version_str, normalize_headers, redact_error_message, Event, RequestBody, RequestSpec,
-    StreamMode, BODY_UPLOAD_CHUNK_SIZE, NON_2XX_CAPTURE_LIMIT,
+    http_version_str, normalize_headers, redact_error_message, validate_multipart_token, Event,
+    MultipartPart, RequestBody, RequestSpec, StreamMode, BODY_UPLOAD_CHUNK_SIZE,
+    NON_2XX_CAPTURE_LIMIT,
 };
 use crate::wakeup;
 use futures_util::StreamExt;
-use reqwest::header::{ACCEPT_ENCODING, CONTENT_LENGTH};
+use reqwest::header::{ACCEPT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE};
+use reqwest::multipart::{Form, Part};
 use reqwest::{Body, Client, Response};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -120,6 +122,7 @@ impl RequestHandle {
         state.push_event(Event::Error {
             code: code.into(),
             message: redact_error_message(&message.into()),
+            status: None,
         });
         Self {
             state,
@@ -170,6 +173,7 @@ pub fn spawn_request(spec: RequestSpec) -> RequestHandle {
         spec.no_proxy,
         spec.allow_insecure,
         spec.http1_only,
+        spec.follow_redirects,
         spec.connect_timeout_ms,
     ) {
         Ok(k) => k,
@@ -302,6 +306,118 @@ fn is_retryable_status(status: u16) -> bool {
     status == 408 || status == 429 || (500..=599).contains(&status)
 }
 
+async fn build_multipart_form(parts: &[MultipartPart]) -> Result<Form, (&'static str, String)> {
+    if parts.is_empty() {
+        return Err((
+            "invalid_request",
+            "multipart must be a nonempty array of parts".to_string(),
+        ));
+    }
+
+    let mut form = Form::new();
+
+    for spec_part in parts {
+        match spec_part {
+            MultipartPart::Text {
+                name,
+                value,
+                content_type,
+            } => {
+                let valid_name = validate_multipart_token("name", name)
+                    .map_err(|e| ("invalid_request", e))?;
+                let mut part = Part::stream_with_length(
+                    Body::from(value.clone()),
+                    value.len() as u64,
+                );
+                if let Some(ct) = content_type {
+                    part = part.mime_str(ct).map_err(|e| {
+                        (
+                            "invalid_request",
+                            format!("invalid multipart content_type '{ct}' for '{valid_name}': {e}"),
+                        )
+                    })?;
+                }
+                form = form.part(valid_name, part);
+            }
+            MultipartPart::File {
+                name,
+                file_path,
+                filename,
+                content_type,
+            } => {
+                let valid_name = validate_multipart_token("name", name)
+                    .map_err(|e| ("invalid_request", e))?;
+                let resolved_filename = match filename {
+                    Some(f) => validate_multipart_token("filename", f)
+                        .map_err(|e| ("invalid_request", e))?,
+                    None => {
+                        let base = file_path
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .ok_or_else(|| {
+                                (
+                                    "invalid_request",
+                                    format!(
+                                        "multipart file_path '{}' has no valid UTF-8 basename",
+                                        file_path.display()
+                                    ),
+                                )
+                            })?;
+                        validate_multipart_token("filename", base)
+                            .map_err(|e| ("invalid_request", e))?
+                    }
+                };
+
+                let meta = tokio::fs::metadata(file_path).await.map_err(|e| {
+                    (
+                        "io",
+                        format!(
+                            "failed to stat multipart file_path '{}': {e}",
+                            file_path.display()
+                        ),
+                    )
+                })?;
+                if !meta.is_file() {
+                    return Err((
+                        "io",
+                        format!(
+                            "multipart file_path '{}' is not a regular file",
+                            file_path.display()
+                        ),
+                    ));
+                }
+
+                let file = tokio::fs::File::open(file_path).await.map_err(|e| {
+                    (
+                        "io",
+                        format!(
+                            "failed to open multipart file_path '{}': {e}",
+                            file_path.display()
+                        ),
+                    )
+                })?;
+
+                let stream = ReaderStream::with_capacity(file, BODY_UPLOAD_CHUNK_SIZE);
+                let mut part = Part::stream_with_length(Body::wrap_stream(stream), meta.len())
+                    .file_name(resolved_filename);
+
+                if let Some(ct) = content_type {
+                    part = part.mime_str(ct).map_err(|e| {
+                        (
+                            "invalid_request",
+                            format!("invalid multipart content_type '{ct}' for '{valid_name}': {e}"),
+                        )
+                    })?;
+                }
+
+                form = form.part(valid_name, part);
+            }
+        }
+    }
+
+    Ok(form)
+}
+
 async fn build_attempt_request(
     client: &Client,
     spec: &RequestSpec,
@@ -317,9 +433,11 @@ async fn build_attempt_request(
     let mut req_builder = client.request(spec.method.clone(), spec.url.clone());
 
     match &spec.body {
-        RequestBody::None => {}
+        RequestBody::None => {
+            req_builder = req_builder.headers(headers);
+        }
         RequestBody::Bytes(b) => {
-            req_builder = req_builder.body(b.clone());
+            req_builder = req_builder.headers(headers).body(b.clone());
         }
         RequestBody::File(path) => {
             let file = tokio::fs::File::open(path).await.map_err(|e| {
@@ -337,14 +455,35 @@ async fn build_attempt_request(
                 }
             }
             let stream = ReaderStream::with_capacity(file, BODY_UPLOAD_CHUNK_SIZE);
-            req_builder = req_builder.body(Body::wrap_stream(stream));
+            req_builder = req_builder.headers(headers).body(Body::wrap_stream(stream));
+        }
+        RequestBody::Multipart(parts) => {
+            if headers.contains_key(CONTENT_TYPE) {
+                return Err((
+                    "invalid_request",
+                    "multipart requests cannot specify a caller Content-Type header".to_string(),
+                ));
+            }
+            let form = build_multipart_form(parts).await?;
+            // Attach caller headers first so reqwest's multipart() sets Content-Type with boundary.
+            req_builder = req_builder.headers(headers).multipart(form);
         }
     }
 
-    req_builder = req_builder.headers(headers);
     req_builder
         .build()
         .map_err(|e| ("request", redact_error_message(&e.to_string())))
+}
+
+fn parsed_content_length(response: &Response) -> Option<u64> {
+    if let Some(raw) = response.headers().get(CONTENT_LENGTH) {
+        if let Ok(s) = raw.to_str() {
+            if let Ok(v) = s.trim().parse::<u64>() {
+                return Some(v);
+            }
+        }
+    }
+    response.content_length()
 }
 
 fn make_part_path(output_path: &Path, req_id: u64) -> PathBuf {
@@ -397,7 +536,11 @@ async fn execute_request(
         .filter(|&ms| ms > 0)
         .map(|ms| start + Duration::from_millis(ms));
     let retry_delay = Duration::from_millis(spec.retry_delay_ms);
-    let has_proxy = !spec.no_proxy && spec.proxy.as_deref().is_some_and(|s| !s.trim().is_empty());
+    let has_proxy = !spec.no_proxy
+        && spec
+            .proxy
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty());
 
     let mut attempt: u32 = 0;
 
@@ -412,6 +555,7 @@ async fn execute_request(
                 state.push_event(Event::Error {
                     code: code.to_string(),
                     message: redact_error_message(&msg),
+                    status: None,
                 });
                 return;
             }
@@ -425,6 +569,7 @@ async fn execute_request(
                 state.push_event(Event::Error {
                     code: code.to_string(),
                     message: redact_error_message(&msg),
+                    status: None,
                 });
                 return;
             }
@@ -448,6 +593,7 @@ async fn execute_request(
                                 state.push_event(Event::Error {
                                     code: code.to_string(),
                                     message: msg,
+                                    status: None,
                                 });
                             }
                             return;
@@ -472,6 +618,7 @@ async fn execute_request(
                                 state.push_event(Event::Error {
                                     code: code.to_string(),
                                     message: msg,
+                                    status: None,
                                 });
                             }
                             return;
@@ -483,6 +630,7 @@ async fn execute_request(
                 state.push_event(Event::Error {
                     code: code.to_string(),
                     message: redact_error_message(&err.to_string()),
+                    status: None,
                 });
                 return;
             }
@@ -493,12 +641,26 @@ async fn execute_request(
     let is_2xx = (200..300).contains(&status);
     let headers = normalize_headers(response.headers());
     let http_version = http_version_str(response.version());
+    let declared_content_length = parsed_content_length(&response);
 
     state.push_event(Event::Headers {
         status,
         headers: headers.clone(),
         http_version: http_version.clone(),
     });
+
+    // Immediate pre-body Content-Length > max_bytes check before opening .part file or reading body.
+    if let (Some(limit), Some(content_len)) = (spec.max_bytes, declared_content_length) {
+        if content_len > limit {
+            drop(response);
+            state.push_event(Event::Error {
+                code: "max_bytes".to_string(),
+                message: format!("body exceeds {limit} bytes"),
+                status: Some(status),
+            });
+            return;
+        }
+    }
 
     // Determine file output state: only write output_path on 2xx.
     let mut part_file: Option<tokio::fs::File> = None;
@@ -523,6 +685,7 @@ async fn execute_request(
                             "failed to create part file '{}': {e}",
                             p_path.display()
                         ),
+                        status: Some(status),
                     });
                     return;
                 }
@@ -537,17 +700,25 @@ async fn execute_request(
     let mut bytes_written: u64 = 0;
 
     let capture_full_body = spec.stream_mode.is_none() && spec.output_path.is_none();
-    let capture_non_2xx_error = !is_2xx && (spec.stream_mode.is_some() || spec.output_path.is_some());
+    let capture_non_2xx_error =
+        !is_2xx && (spec.stream_mode.is_some() || spec.output_path.is_some());
 
     loop {
         let next_item =
             match await_with_controls(body_stream.next(), deadline, &cancel_token).await {
                 Ok(item) => item,
-                Err(("cancelled", _)) => return,
+                Err(("cancelled", _)) => {
+                    drop(part_file);
+                    drop(part_guard);
+                    return;
+                }
                 Err((code, msg)) => {
+                    drop(part_file);
+                    drop(part_guard);
                     state.push_event(Event::Error {
                         code: code.to_string(),
                         message: msg,
+                        status: Some(status),
                     });
                     return;
                 }
@@ -560,10 +731,13 @@ async fn execute_request(
         let chunk = match chunk_res {
             Ok(c) => c,
             Err(err) => {
+                drop(part_file);
+                drop(part_guard);
                 let code = classify_reqwest_error(&err, has_proxy);
                 state.push_event(Event::Error {
                     code: code.to_string(),
                     message: redact_error_message(&err.to_string()),
+                    status: Some(status),
                 });
                 return;
             }
@@ -576,11 +750,12 @@ async fn execute_request(
         bytes_received = bytes_received.saturating_add(chunk.len() as u64);
         if let Some(limit) = spec.max_bytes {
             if bytes_received > limit {
+                drop(part_file);
+                drop(part_guard);
                 state.push_event(Event::Error {
                     code: "max_bytes".to_string(),
-                    message: format!(
-                        "response exceeded max_bytes limit ({bytes_received} > {limit})"
-                    ),
+                    message: format!("body exceeds {limit} bytes"),
+                    status: Some(status),
                 });
                 return;
             }
@@ -588,9 +763,12 @@ async fn execute_request(
 
         if let Some(ref mut file) = part_file {
             if let Err(e) = file.write_all(&chunk).await {
+                drop(part_file);
+                drop(part_guard);
                 state.push_event(Event::Error {
                     code: "io".to_string(),
                     message: format!("failed writing response to output_path: {e}"),
+                    status: Some(status),
                 });
                 return;
             }
@@ -646,18 +824,25 @@ async fn execute_request(
 
     // Finalize atomic rename for output_path on clean 2xx EOF.
     let mut final_output_path: Option<String> = None;
-    if let (Some(mut file), Some(mut guard), Some(part_path), Some(output_path)) =
-        (part_file, part_guard, part_path_opt, spec.output_path.as_ref())
-    {
+    if let (Some(mut file), Some(mut guard), Some(part_path), Some(output_path)) = (
+        part_file,
+        part_guard,
+        part_path_opt,
+        spec.output_path.as_ref(),
+    ) {
         if let Err(e) = file.flush().await {
+            drop(file);
+            drop(guard);
             state.push_event(Event::Error {
                 code: "io".to_string(),
                 message: format!("failed flushing output_path part file: {e}"),
+                status: Some(status),
             });
             return;
         }
         drop(file);
         if let Err(e) = rename_part_to_output(&part_path, output_path).await {
+            drop(guard);
             state.push_event(Event::Error {
                 code: "io".to_string(),
                 message: format!(
@@ -665,6 +850,7 @@ async fn execute_request(
                     part_path.display(),
                     output_path.display()
                 ),
+                status: Some(status),
             });
             return;
         }

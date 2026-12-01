@@ -1,12 +1,12 @@
 use crate::request::{spawn_request, RequestHandle};
 use crate::spec::{
-    append_header, parse_http_url, parse_method, parse_stream_mode, Event, RequestBody,
-    RequestSpec,
+    append_header, parse_http_url, parse_method, parse_stream_mode, validate_multipart_token,
+    Event, MultipartPart, RequestBody, RequestSpec, API_VERSION,
 };
 use crate::wakeup;
 use bytes::Bytes;
 use mlua::prelude::*;
-use reqwest::header::HeaderMap;
+use reqwest::header::{HeaderMap, CONTENT_TYPE};
 use std::path::PathBuf;
 
 pub struct NativeRequest {
@@ -104,10 +104,17 @@ fn event_to_lua_table(lua: &Lua, event: Event) -> LuaResult<LuaTable> {
             }
             tbl.raw_set("http_version", http_version)?;
         }
-        Event::Error { code, message } => {
+        Event::Error {
+            code,
+            message,
+            status,
+        } => {
             tbl.raw_set("type", "error")?;
             tbl.raw_set("code", code)?;
             tbl.raw_set("message", message)?;
+            if let Some(st) = status {
+                tbl.raw_set("status", st)?;
+            }
         }
     }
     Ok(tbl)
@@ -188,6 +195,122 @@ fn parse_lua_headers(headers_val: Option<LuaTable>) -> LuaResult<HeaderMap> {
     Ok(map)
 }
 
+fn parse_lua_multipart(tbl: LuaTable) -> LuaResult<Vec<MultipartPart>> {
+    let len = tbl.raw_len();
+    if len == 0 {
+        return Err(LuaError::RuntimeError(
+            "spec.multipart must be a nonempty 1-based array".to_string(),
+        ));
+    }
+
+    // Reject non-array or sparse tables.
+    let mut total_pairs = 0usize;
+    for pair in tbl.pairs::<LuaValue, LuaValue>() {
+        let (k, _) = pair?;
+        match k {
+            LuaValue::Integer(i) if i >= 1 && (i as usize) <= len => {
+                total_pairs += 1;
+            }
+            LuaValue::Number(n)
+                if n.is_finite()
+                    && n.fract() == 0.0
+                    && n >= 1.0
+                    && (n as usize) <= len =>
+            {
+                total_pairs += 1;
+            }
+            _ => {
+                return Err(LuaError::RuntimeError(
+                    "spec.multipart must be a dense 1-based array".to_string(),
+                ));
+            }
+        }
+    }
+    if total_pairs != len {
+        return Err(LuaError::RuntimeError(
+            "spec.multipart must be a dense 1-based array".to_string(),
+        ));
+    }
+
+    let mut parts = Vec::with_capacity(len);
+    for idx in 1..=len {
+        let item: LuaTable = tbl.raw_get(idx).map_err(|_| {
+            LuaError::RuntimeError(format!("spec.multipart[{idx}] must be a table"))
+        })?;
+
+        let name_raw: String = item
+            .get::<Option<String>>("name")?
+            .ok_or_else(|| {
+                LuaError::RuntimeError(format!("spec.multipart[{idx}].name is required"))
+            })?;
+        let name =
+            validate_multipart_token("name", &name_raw).map_err(LuaError::RuntimeError)?;
+
+        let value_opt: Option<LuaString> = item.get("value")?;
+        let file_path_opt: Option<String> = item.get("file_path")?;
+        let filename_opt: Option<String> = item.get::<Option<String>>("filename")?.and_then(|s| {
+            if s.trim().is_empty() {
+                None
+            } else {
+                Some(s)
+            }
+        });
+        let content_type_opt: Option<String> = item
+            .get::<Option<String>>("content_type")?
+            .and_then(|s| {
+                let t = s.trim();
+                if t.is_empty() {
+                    None
+                } else {
+                    Some(t.to_string())
+                }
+            });
+
+        match (value_opt, file_path_opt) {
+            (Some(_), Some(_)) => {
+                return Err(LuaError::RuntimeError(format!(
+                    "spec.multipart[{idx}]: value and file_path are mutually exclusive"
+                )));
+            }
+            (None, None) => {
+                return Err(LuaError::RuntimeError(format!(
+                    "spec.multipart[{idx}]: must provide either value or file_path"
+                )));
+            }
+            (Some(val), None) => {
+                parts.push(MultipartPart::Text {
+                    name,
+                    value: val.as_bytes().to_vec(),
+                    content_type: content_type_opt,
+                });
+            }
+            (None, Some(path_str)) => {
+                let trimmed = path_str.trim();
+                if trimmed.is_empty() {
+                    return Err(LuaError::RuntimeError(format!(
+                        "spec.multipart[{idx}].file_path must be nonblank"
+                    )));
+                }
+                let filename = match filename_opt {
+                    Some(f) => Some(
+                        validate_multipart_token("filename", &f)
+                            .map_err(LuaError::RuntimeError)?,
+                    ),
+                    None => None,
+                };
+                parts.push(MultipartPart::File {
+                    name,
+                    file_path: PathBuf::from(trimmed),
+                    filename,
+                    content_type: content_type_opt,
+                });
+            }
+        }
+    }
+
+    Ok(parts)
+}
+
 fn parse_optional_u64(tbl: &LuaTable, field: &str) -> LuaResult<Option<u64>> {
     match tbl.get::<LuaValue>(field)? {
         LuaValue::Nil => Ok(None),
@@ -246,18 +369,31 @@ fn parse_request_spec(spec: LuaTable) -> LuaResult<RequestSpec> {
             Some(PathBuf::from(t))
         }
     });
+    let multipart_val: Option<LuaTable> = spec.get("multipart")?;
 
-    if body_val.is_some() && body_path_clean.is_some() {
+    let payload_kinds = usize::from(body_val.is_some())
+        + usize::from(body_path_clean.is_some())
+        + usize::from(multipart_val.is_some());
+    if payload_kinds > 1 {
         return Err(LuaError::RuntimeError(
-            "spec.body and spec.body_path are mutually exclusive".to_string(),
+            "spec.body, spec.body_path, and spec.multipart are mutually exclusive".to_string(),
         ));
     }
 
-    let body = match (body_val, body_path_clean) {
-        (Some(s), None) => RequestBody::Bytes(Bytes::copy_from_slice(&s.as_bytes())),
-        (None, Some(p)) => RequestBody::File(p),
-        (None, None) => RequestBody::None,
-        (Some(_), Some(_)) => unreachable!(),
+    let body = match (body_val, body_path_clean, multipart_val) {
+        (Some(s), None, None) => RequestBody::Bytes(Bytes::copy_from_slice(&s.as_bytes())),
+        (None, Some(p), None) => RequestBody::File(p),
+        (None, None, Some(mp_tbl)) => {
+            if headers.contains_key(CONTENT_TYPE) {
+                return Err(LuaError::RuntimeError(
+                    "spec.multipart cannot be combined with a caller-supplied Content-Type header"
+                        .to_string(),
+                ));
+            }
+            RequestBody::Multipart(parse_lua_multipart(mp_tbl)?)
+        }
+        (None, None, None) => RequestBody::None,
+        _ => unreachable!(),
     };
 
     let output_path: Option<PathBuf> = spec.get::<Option<String>>("output_path")?.and_then(|s| {
@@ -273,6 +409,7 @@ fn parse_request_spec(spec: LuaTable) -> LuaResult<RequestSpec> {
     let stream_mode =
         parse_stream_mode(stream_mode_raw.as_deref()).map_err(LuaError::RuntimeError)?;
 
+    let follow_redirects: bool = spec.get::<Option<bool>>("follow_redirects")?.unwrap_or(true);
     let proxy: Option<String> = spec.get("proxy")?;
     let no_proxy: bool = spec.get::<Option<bool>>("no_proxy")?.unwrap_or(false);
     let allow_insecure: bool = spec.get::<Option<bool>>("allow_insecure")?.unwrap_or(false);
@@ -293,6 +430,7 @@ fn parse_request_spec(spec: LuaTable) -> LuaResult<RequestSpec> {
         body,
         output_path,
         stream_mode,
+        follow_redirects,
         proxy,
         no_proxy,
         allow_insecure,
@@ -316,7 +454,7 @@ fn nvim_http(lua: &Lua) -> LuaResult<LuaTable> {
         lua.create_function(|lua, ()| {
             let tbl = lua.create_table()?;
             tbl.raw_set("version", env!("CARGO_PKG_VERSION"))?;
-            tbl.raw_set("api_version", 1)?;
+            tbl.raw_set("api_version", API_VERSION)?;
             Ok(tbl)
         })?,
     )?;

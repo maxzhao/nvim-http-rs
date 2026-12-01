@@ -4,6 +4,7 @@ use reqwest::Method;
 use std::path::PathBuf;
 use url::Url;
 
+pub const API_VERSION: u32 = 2;
 pub const NON_2XX_CAPTURE_LIMIT: usize = 65_536;
 pub const BODY_UPLOAD_CHUNK_SIZE: usize = 65_536;
 
@@ -14,10 +15,26 @@ pub enum StreamMode {
 }
 
 #[derive(Debug, Clone)]
+pub enum MultipartPart {
+    Text {
+        name: String,
+        value: Vec<u8>,
+        content_type: Option<String>,
+    },
+    File {
+        name: String,
+        file_path: PathBuf,
+        filename: Option<String>,
+        content_type: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone)]
 pub enum RequestBody {
     None,
     Bytes(Bytes),
     File(PathBuf),
+    Multipart(Vec<MultipartPart>),
 }
 
 #[derive(Debug, Clone)]
@@ -28,6 +45,7 @@ pub struct RequestSpec {
     pub body: RequestBody,
     pub output_path: Option<PathBuf>,
     pub stream_mode: Option<StreamMode>,
+    pub follow_redirects: bool,
     pub proxy: Option<String>,
     pub no_proxy: bool,
     pub allow_insecure: bool,
@@ -66,6 +84,7 @@ pub enum Event {
     Error {
         code: String,
         message: String,
+        status: Option<u16>,
     },
 }
 
@@ -115,10 +134,21 @@ pub fn parse_stream_mode(raw: Option<&str>) -> Result<Option<StreamMode>, String
     }
 }
 
+pub fn validate_multipart_token(label: &str, raw: &str) -> Result<String, String> {
+    if raw.trim().is_empty() {
+        return Err(format!("multipart part {label} must be nonblank"));
+    }
+    if raw.contains('\r') || raw.contains('\n') {
+        return Err(format!(
+            "multipart part {label} must not contain CR or LF characters"
+        ));
+    }
+    Ok(raw.to_string())
+}
+
 pub fn validate_proxy_url(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim();
-    let parsed = Url::parse(trimmed)
-        .map_err(|_| "malformed proxy URL".to_string())?;
+    let parsed = Url::parse(trimmed).map_err(|_| "malformed proxy URL".to_string())?;
     match parsed.scheme() {
         "http" | "https" | "socks5" | "socks5h" => {}
         scheme => {
@@ -133,11 +163,7 @@ pub fn validate_proxy_url(raw: &str) -> Result<String, String> {
     Ok(trimmed.to_string())
 }
 
-pub fn append_header(
-    map: &mut HeaderMap,
-    name: &str,
-    value: &str,
-) -> Result<(), String> {
+pub fn append_header(map: &mut HeaderMap, name: &str, value: &str) -> Result<(), String> {
     let header_name = HeaderName::from_bytes(name.trim().as_bytes())
         .map_err(|_| format!("invalid header name: '{}'", name.trim()))?;
     let header_value = HeaderValue::from_str(value.trim())
@@ -159,7 +185,9 @@ pub fn redact_error_message(msg: &str) -> String {
         out.push_str(&rest[..scheme_start]);
         let candidate = &rest[scheme_start..];
         let url_end = candidate
-            .find(|c: char| c.is_whitespace() || matches!(c, ')' | ']' | '}' | '"' | '\'' | ',' | ';'))
+            .find(|c: char| {
+                c.is_whitespace() || matches!(c, ')' | ']' | '}' | '"' | '\'' | ',' | ';')
+            })
             .unwrap_or(candidate.len());
         let raw_url = &candidate[..url_end];
         if let Ok(mut parsed) = Url::parse(raw_url) {
